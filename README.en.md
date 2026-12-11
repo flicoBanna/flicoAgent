@@ -21,7 +21,7 @@ This repository contains the framework source code and example pages. The framew
 Requires Node.js 22.22.3 (specified in `.nvmrc`) and npm 10.
 
 ```bash
-git clone --branch feature/agent https://github.com/flicoH/flicoAgent agent
+git clone https://github.com/flicoH/flicoAgent agent
 cd agent
 nvm install  # If using nvm; reads .nvmrc
 nvm use      # Skip these two nvm commands if the required Node.js version is already active

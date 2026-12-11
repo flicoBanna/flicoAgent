@@ -1,0 +1,31 @@
+{
+  "key": "user-profile-cb71116e5a7b32eeedc06b8fcdfcedb3ea9cc56cb096142387abc3b0c08c5b5f",
+  "scope": "billing-scope",
+  "userId": "u-bill-1",
+  "facts": [
+    {
+      "id": "2a1fb202-8226-4cd0-99ce-74125680fa12",
+      "category": "preference",
+      "content": "喜欢简明中文回复",
+      "keywords": [
+        "喜欢简明中文回复",
+        "喜欢",
+        "欢简",
+        "简明",
+        "明中",
+        "中文",
+        "文回",
+        "回复"
+      ],
+      "confidence": 0.95,
+      "sourceThreadId": "th-bill",
+      "sourceRunId": "29a4dd66-ae80-4542-bc7d-45fdabad23b7",
+      "createdAt": 1796457475238,
+      "updatedAt": 1796457475246,
+      "accessCount": 1,
+      "lastAccessedAt": 1796457475240
+    }
+  ],
+  "createdAt": 1796457475238,
+  "updatedAt": 1796457475246
+}

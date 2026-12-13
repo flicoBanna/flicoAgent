@@ -90,7 +90,17 @@ const alias = {
 const baseConfig = {
   plugins: [vue(), elpisTplPlugin()],
   resolve: {
-    alias,
+    alias: [
+      // file: 链接安装时，业务页面与框架页面共用同一份路由和组件库。
+      ...['vue-router', 'element-plus'].map(name => ({
+        find: new RegExp('^' + name + '$'),
+        replacement: path.resolve(
+          path.dirname(require.resolve(name + '/package.json')),
+          require(name + '/package.json').module
+        ),
+      })),
+      ...Object.entries(alias).map(([find, replacement]) => ({ find, replacement })),
+    ],
     dedupe: ['vue', 'element-plus'],
     extensions: ['.js', '.vue', '.less', '.css'],
   },

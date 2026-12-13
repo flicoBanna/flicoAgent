@@ -1413,8 +1413,8 @@ function lockRowQuery<TBuilder extends { forUpdate?: () => unknown; skipLocked?:
 /** 以 MySQL 事务和行锁协调共享队列中的任务领取与状态更新。 */
 export class MysqlJobStore implements JobStore {
   private readonly namespaceKey: string;
-  private tableReady?: Promise<void>;
-  private archiveTableReady?: Promise<void>;
+  private readonly tableSetup = new Map<string, Promise<void>>();
+  private readonly failures = new Map<string, number>();
 
   constructor(
     private readonly database: Knex,
@@ -1832,50 +1832,65 @@ export class MysqlJobStore implements JobStore {
     );
   }
 
+  // 同表并发初始化共享一次 DDL。失败后由下一次访问退避重试，归档表独立恢复。
+  private initializeTable(table: string, sql: string): Promise<void> {
+    const existing = this.tableSetup.get(table);
+    if (existing) return existing;
+    const failures = this.failures.get(table) ?? 0;
+    const pending = Promise.resolve().then(async () => {
+      if (failures) {
+        const delay = Math.min(5000, 100 * 2 ** Math.min(failures - 1, 6));
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+      await this.database.raw(sql);
+      this.failures.delete(table);
+    }).catch(error => {
+      this.tableSetup.delete(table);
+      this.failures.set(table, failures + 1);
+      throw error;
+    });
+    this.tableSetup.set(table, pending);
+    return pending;
+  }
+
   private ensureTable(): Promise<void> {
-    if (!this.tableReady) {
-      this.tableReady = this.database.raw(`
-        CREATE TABLE IF NOT EXISTS ${JOBS_TABLE} (
-          namespace_key VARCHAR(64) NOT NULL,
-          job_id VARCHAR(128) NOT NULL,
-          run_id VARCHAR(128) NOT NULL DEFAULT '',
-          status VARCHAR(32) NOT NULL,
-          worker_id VARCHAR(128) NULL,
-          available_at_ms BIGINT NULL,
-          lease_expires_at_ms BIGINT NULL,
-          completed_at_ms BIGINT NULL,
-          version INT NOT NULL DEFAULT 1,
-          created_at VARCHAR(40) NOT NULL,
-          updated_at VARCHAR(40) NOT NULL,
-          payload LONGTEXT NOT NULL,
-          PRIMARY KEY (namespace_key, job_id),
-          KEY idx_ready (namespace_key, status, available_at_ms, created_at),
-          KEY idx_lease (namespace_key, status, lease_expires_at_ms),
-          KEY idx_run (namespace_key, run_id, status),
-          KEY idx_terminal (namespace_key, status, completed_at_ms)
-        )
-      `).then(() => undefined);
-    }
-    return this.tableReady;
+    return this.initializeTable(JOBS_TABLE, `
+      CREATE TABLE IF NOT EXISTS ${JOBS_TABLE} (
+        namespace_key VARCHAR(64) NOT NULL,
+        job_id VARCHAR(128) NOT NULL,
+        run_id VARCHAR(128) NOT NULL DEFAULT '',
+        status VARCHAR(32) NOT NULL,
+        worker_id VARCHAR(128) NULL,
+        available_at_ms BIGINT NULL,
+        lease_expires_at_ms BIGINT NULL,
+        completed_at_ms BIGINT NULL,
+        version INT NOT NULL DEFAULT 1,
+        created_at VARCHAR(40) NOT NULL,
+        updated_at VARCHAR(40) NOT NULL,
+        payload LONGTEXT NOT NULL,
+        PRIMARY KEY (namespace_key, job_id),
+        KEY idx_ready (namespace_key, status, available_at_ms, created_at),
+        KEY idx_lease (namespace_key, status, lease_expires_at_ms),
+        KEY idx_run (namespace_key, run_id, status),
+        KEY idx_terminal (namespace_key, status, completed_at_ms)
+      )
+    `);
   }
 
   private ensureArchiveTable(): Promise<void> {
-    if (!this.archiveTableReady) {
-      this.archiveTableReady = this.database.raw(`
-        CREATE TABLE IF NOT EXISTS ${JOBS_ARCHIVE_TABLE} (
-          namespace_key VARCHAR(64) NOT NULL,
-          job_id VARCHAR(128) NOT NULL,
-          run_id VARCHAR(128) NOT NULL DEFAULT '',
-          status VARCHAR(32) NOT NULL,
-          created_at VARCHAR(40) NOT NULL,
-          completed_at VARCHAR(40) NOT NULL,
-          archived_at VARCHAR(40) NOT NULL,
-          payload LONGTEXT NOT NULL,
-          PRIMARY KEY (namespace_key, job_id),
-          KEY idx_archived_at (namespace_key, archived_at)
-        )
-      `).then(() => undefined);
-    }
-    return this.archiveTableReady;
+    return this.initializeTable(JOBS_ARCHIVE_TABLE, `
+      CREATE TABLE IF NOT EXISTS ${JOBS_ARCHIVE_TABLE} (
+        namespace_key VARCHAR(64) NOT NULL,
+        job_id VARCHAR(128) NOT NULL,
+        run_id VARCHAR(128) NOT NULL DEFAULT '',
+        status VARCHAR(32) NOT NULL,
+        created_at VARCHAR(40) NOT NULL,
+        completed_at VARCHAR(40) NOT NULL,
+        archived_at VARCHAR(40) NOT NULL,
+        payload LONGTEXT NOT NULL,
+        PRIMARY KEY (namespace_key, job_id),
+        KEY idx_archived_at (namespace_key, archived_at)
+      )
+    `);
   }
 }

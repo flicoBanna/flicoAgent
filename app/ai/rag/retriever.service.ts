@@ -1,3 +1,4 @@
+import { RebuildJobs, type InternalRebuildJob } from './internal/rebuild-jobs';
 import { ForbiddenException, Inject, Injectable } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
@@ -141,13 +142,6 @@ export interface RagRebuildAccessOptions {
   admin?: boolean;
 }
 
-interface InternalRebuildJob {
-  job: RagRebuildJob;
-  ownerScope?: string;
-  docMetadata: Map<string, Record<string, unknown>>;
-  docChunkCounts: Map<string, number>;
-}
-
 export interface RagTagSummaryItem {
   tag: string;
   docs: number;
@@ -208,8 +202,8 @@ export interface RagAutoTagResult {
   documents: RagAutoTagDocumentReport[];
 }
 
-const MAX_REBUILD_JOBS = 20;
 
+const revisions = new WeakMap<object, Map<string, number>>();
 const SHARED_VECTOR_STORE_LOCKS = new WeakMap<object, Map<string, Promise<unknown>>>();
 
 function serializeOnSharedVectorStore<T>(
@@ -365,7 +359,10 @@ function applyManualTagMutation(
 @Injectable()
 export class RetrieverService {
   private readonly writeCoordinator: RagWriteCoordinator;
-  private readonly rebuildJobs = new Map<string, InternalRebuildJob>();
+  private readonly rebuildJobs: RebuildJobs;
+  private readonly scheduled = new Set<string>();
+  private recoveryTimer?: NodeJS.Timeout;
+  private stopped = false;
   private warnedUnsafeReplaceFallback = false;
 
   constructor(
@@ -374,6 +371,8 @@ export class RetrieverService {
     @Inject(RAG_SOURCE) private readonly source: RagSource = directoryRagSource(resolveRagFixturesPath(configService)),
   ) {
     const ragOptions = resolveRagOptions(configService);
+    this.rebuildJobs = new RebuildJobs(vectorStore, source.key,
+      configService.get<string>('ai.rag.rebuildJobsPath') ?? vectorStore.rebuildJobsPath);
     this.writeCoordinator = new RagWriteCoordinator({
       maxConcurrentWrites: ragOptions.maxConcurrentWrites,
       maxConcurrentWritesPerScope: ragOptions.maxConcurrentWritesPerScope,
@@ -428,61 +427,90 @@ export class RetrieverService {
       docMetadata: new Map(),
       docChunkCounts: new Map(),
     };
-    this.rebuildJobs.set(job.jobId, entry);
-    while (this.rebuildJobs.size > MAX_REBUILD_JOBS) {
-      const oldestKey = this.rebuildJobs.keys().next().value;
-      if (oldestKey) this.rebuildJobs.delete(oldestKey);
-    }
-
-    const update = (patch: Partial<RagRebuildJob>) => {
-      Object.assign(job, patch, { updatedAt: new Date().toISOString() });
-    };
-
-    const root = this.sourceKey(dir);
-    void this.writeCoordinator.runRootRebuild(root, async () => {
-      const options = resolveRagOptions(this.configService);
-      const targetSource = dir === undefined ? this.source : directoryRagSource(dir, options.parsers);
-      update({ status: 'running', phase: 'scanning', startedAt: new Date().toISOString(), progress: 5 });
-      try {
-        const result = await this.indexSource(
-          targetSource,
-          true,
-          (progress) => {
-            update(progress);
-          },
-          (docId, meta, chunkCount) => {
-            entry.docMetadata.set(docId, meta);
-            if (chunkCount !== undefined) {
-              entry.docChunkCounts.set(docId, chunkCount);
-            }
-          },
-        );
-        update({
-          status: 'succeeded',
-          phase: 'completed',
-          progress: 100,
-          currentDocId: undefined,
-          finishedAt: new Date().toISOString(),
-          result,
-        });
-      } catch (error) {
-        update({
-          status: 'failed',
-          phase: 'failed',
-          currentDocId: undefined,
-          finishedAt: new Date().toISOString(),
-          error: sanitizeJobError(error),
-        });
-      }
-    }).catch(() => undefined);
-
+    if (dir !== undefined) entry.dir = resolve(dir);
+    this.rebuildJobs.save(entry);
+    this.scheduleRebuild(entry);
     return cloneJob(job);
+  }
+
+  onModuleInit(): void {
+    if (!this.rebuildJobs.persistent || this.recoveryTimer) return;
+    const recover = () => {
+      try {
+        for (const entry of this.rebuildJobs.list()) {
+          if (this.rebuildJobs.isRecoverable(entry.job)) {
+            this.scheduleRebuild(entry);
+          }
+        }
+      } catch (error) {
+        console.error('[RAG] Rebuild recovery scan failed', error);
+      }
+    };
+    recover();
+    this.recoveryTimer = setInterval(recover, 10_000);
+    this.recoveryTimer.unref?.();
+  }
+
+  onModuleDestroy(): void {
+    this.stopped = true;
+    if (this.recoveryTimer) clearInterval(this.recoveryTimer);
+  }
+
+  private scheduleRebuild(snapshot: InternalRebuildJob): void {
+    const id = snapshot.job.jobId;
+    if (this.stopped || this.scheduled.has(id)) return;
+    this.scheduled.add(id);
+    void this.writeCoordinator.runRootRebuild(this.sourceKey(snapshot.dir), async () => {
+      if (this.stopped) return;
+      await this.rebuildJobs.claim(id, async entry => {
+        const { job, dir, attempt } = entry;
+        const assertOwner = () => {
+          if (this.stopped || this.rebuildJobs.get(id)?.attempt !== attempt) {
+            throw new Error('Rebuild lease lost');
+          }
+        };
+        let lastWrite = 0;
+        const update = (patch: Partial<RagRebuildJob>) => {
+          const changed = patch.phase && patch.phase !== job.phase;
+          Object.assign(job, patch, { updatedAt: new Date().toISOString() });
+          if (!changed && !patch.status && Date.now() - lastWrite < 200) return;
+          if (lastWrite) assertOwner();
+          this.rebuildJobs.save(entry);
+          lastWrite = Date.now();
+        };
+        entry.docMetadata.clear();
+        entry.docChunkCounts.clear();
+        update({ status: 'running', phase: 'scanning', startedAt: new Date().toISOString(),
+          progress: 5, totalDocuments: 0, processedDocuments: 0, currentDocId: undefined });
+        try {
+          const options = resolveRagOptions(this.configService);
+          const target = dir === undefined ? this.source : directoryRagSource(dir, options.parsers);
+          const result = await this.indexSource(target, true, update, (docId, meta, count) => {
+            entry.docMetadata.set(docId, meta);
+            if (count !== undefined) entry.docChunkCounts.set(docId, count);
+          }, assertOwner);
+          const allFailed = result.failed.length > 0 && !result.succeeded.length && !result.skipped.length;
+          update({
+            ...(allFailed
+              ? { status: 'failed' as const, phase: 'failed' as const, error: 'All documents failed to rebuild' }
+              : { status: 'succeeded' as const, phase: 'completed' as const }),
+            progress: 100, currentDocId: undefined, finishedAt: new Date().toISOString(), result,
+          });
+        } catch (error) {
+          if (this.stopped || this.rebuildJobs.get(id)?.attempt !== attempt) return;
+          update({ status: 'failed', phase: 'failed', currentDocId: undefined,
+            finishedAt: new Date().toISOString(), error: sanitizeJobError(error) });
+        }
+      });
+    }).catch(error => {
+      console.error('[RAG] Rebuild scheduling failed', id, error);
+    }).finally(() => this.scheduled.delete(id));
   }
 
   listRebuildJobs(access?: RagRebuildAccessOptions): RagRebuildJob[] {
     const acl = resolveRagOptions(this.configService).acl;
     const projected: RagRebuildJob[] = [];
-    for (const entry of this.rebuildJobs.values()) {
+    for (const entry of this.rebuildJobs.list()) {
       const visible = this.projectRebuildJob(entry, access, acl);
       if (visible) {
         projected.push(visible);
@@ -745,7 +773,7 @@ export class RetrieverService {
 
       // J03 + H02：在共享文档互斥锁内原子执行“归属复验 -> 原文持久化 -> 向量索引替换（失败回滚原文）”，
       // 防止多个检索实例并发上传同一新 docId 时绕过租户隔离互相覆盖。
-      const persistedSource = await this.withDocumentLock(root, docId, async () => {
+      const persistedSource = await this.withIndexLock(root, async () => {
         await this.assertDocumentOverwriteAllowed(root, docId, dir, effectiveFilters, ragOptions.acl, options);
 
         let didPersistSource = false;
@@ -1078,7 +1106,7 @@ export class RetrieverService {
         return { docId, updatedChunks: 0, tags: [], tagSources: {} };
       }
 
-      return this.withDocumentLock(root, docId, async () => {
+      return this.withIndexLock(root, async () => {
         const chunks = await this.vectorStore.listChunks!(root, {
           docId,
           kind: 'rag',
@@ -1441,7 +1469,7 @@ export class RetrieverService {
       if (effectiveFilters === ACL_DENY_ALL) {
         return 0;
       }
-      return this.withDocumentLock(root, docId, async () => {
+      return this.withIndexLock(root, async () => {
         if (effectiveFilters.length > 0 || (options?.scope && options?.enforceAcl !== false)) {
           if (!this.vectorStore.listChunks) {
             if (effectiveFilters.length > 0) return 0;
@@ -1462,7 +1490,30 @@ export class RetrieverService {
     });
   }
 
-  private withDocumentLock<T>(root: string, docId: string, task: () => Promise<T>): Promise<T> {
+  private async documentVersions(root: string): Promise<Map<string, string>> {
+    const hashes = new Map<string, ReturnType<typeof createHash>>();
+    if (this.vectorStore.listChunks) {
+      for (const chunk of await this.vectorStore.listChunks(root, { kind: 'rag' })) {
+        const hash = hashes.get(chunk.docId) ?? createHash('sha256');
+        hash.update(JSON.stringify([chunk.id, chunk.text, chunk.meta]));
+        hashes.set(chunk.docId, hash);
+      }
+    }
+    return new Map([...hashes].map(([id, hash]) => [id, hash.digest('hex')]));
+  }
+
+  // 单文档提交与快照校验、发布共用存储锁。扫描和向量化不占用此锁。
+  private withIndexLock<T>(root: string, operation: () => Promise<T>): Promise<T> {
+    const docId = '__flico_index_commit__';
+    const task = async () => {
+      const result = await operation();
+      if (!this.vectorStore.listChunks) {
+        const counters = revisions.get(this.vectorStore) ?? new Map<string, number>();
+        counters.set(root, (counters.get(root) ?? 0) + 1);
+        revisions.set(this.vectorStore, counters);
+      }
+      return result;
+    };
     if (typeof this.vectorStore.withDocumentLock === 'function') {
       return this.vectorStore.withDocumentLock(root, docId, task);
     }
@@ -1652,6 +1703,7 @@ export class RetrieverService {
     rebuild: boolean,
     onProgress?: (patch: Partial<RagRebuildJob>) => void,
     onDocumentMetadata?: (docId: string, meta: Record<string, unknown>, chunkCount?: number) => void,
+    assertOwner?: () => void,
   ): Promise<RagRebuildResult> {
     if (rebuild && !this.vectorStore.syncDirectory) throw new Error('VectorStore does not support rebuilding the index');
     const root = source.key;
@@ -1662,6 +1714,30 @@ export class RetrieverService {
     }
     const result: RagRebuildResult = { ingested: 0, chunks: 0, succeeded: [], skipped: [], failed: [] };
     if (wikiEnabled) result.wiki = { pages: 0, sections: 0, generatedSections: 0 };
+    const baseline = await this.documentVersions(root);
+    const generation = revisions.get(this.vectorStore)?.get(root);
+    const retain = new Set<string>();
+    let records: VectorRecord[] = [];
+    const publish = (task: () => Promise<void>) => this.withIndexLock(root, () =>
+      this.writeCoordinator.withRootSwitchBarrier(root, async () => {
+        const current = await this.documentVersions(root);
+        const changed = new Set([...baseline.keys(), ...current.keys()].filter(
+          id => baseline.get(id) !== current.get(id),
+        ));
+        // Wiki 可能跨文档引用，无法局部合并。无分片读取能力的扩展也只能拒绝旧快照。
+        if ((wikiEnabled && changed.size) || generation !== revisions.get(this.vectorStore)?.get(root)) {
+          throw new Error('RAG index changed during rebuild. Retry with a fresh snapshot.');
+        }
+        if (changed.size) {
+          for (const id of changed) retain.add(id);
+          records = records.filter(record => !changed.has(record.docId));
+          result.skipped.push(...result.succeeded.filter(id => changed.has(id)));
+          result.succeeded = result.succeeded.filter(id => !changed.has(id));
+        }
+        assertOwner?.();
+        await task();
+      }),
+    );
     const documents = await source.documents().catch(error => {
       // 兼容直接灌库时根目录缺失的空结果。重建时目录扫描必须完整成功。
       if (!rebuild && error instanceof RagDirectoryNotFound) return null;
@@ -1669,7 +1745,7 @@ export class RetrieverService {
     });
     if (!documents?.length) {
       onProgress?.({ totalDocuments: 0, processedDocuments: 0, phase: 'syncing', progress: 90 });
-      if (documents && this.vectorStore.syncDirectory) await this.vectorStore.syncDirectory(root, [], new Set());
+      if (documents && this.vectorStore.syncDirectory) await publish(() => this.vectorStore.syncDirectory!(root, [], retain));
       return result;
     }
 
@@ -1681,7 +1757,6 @@ export class RetrieverService {
     });
 
     const chunker = resolveChunker(options);
-    const records: VectorRecord[] = [];
     let embedder: EmbeddingProvider | undefined;
     let dimensions: number | undefined;
     const indexShare = wikiEnabled ? 65 : 80;
@@ -1835,7 +1910,7 @@ export class RetrieverService {
       progress: 10 + indexShare,
     });
 
-    const retain = new Set(result.failed.map(({ docId }) => docId));
+    for (const { docId } of result.failed) retain.add(docId);
     let wikiRecords: VectorRecord[] = [];
     if (wikiEnabled) {
       onProgress?.({ phase: 'wiki', progress: 80 });
@@ -1858,16 +1933,16 @@ export class RetrieverService {
     onProgress?.({ phase: 'syncing', progress: 92 });
     if (typeof this.vectorStore.switchIndexVersion === 'function') {
       const version = randomUUID();
-      await this.writeCoordinator.withRootSwitchBarrier(root, () =>
+      await publish(() =>
         this.vectorStore.switchIndexVersion!(root, version, records.concat(wikiRecords), retain),
       );
     } else if (this.vectorStore.syncDirectory) {
-      await this.writeCoordinator.withRootSwitchBarrier(root, () =>
+      await publish(() =>
         this.vectorStore.syncDirectory!(root, records.concat(wikiRecords), retain),
       );
     } else if (records.length) {
       // 旧扩展仅支持按旧 ID 更新，保留其直接灌库行为。
-      await this.writeCoordinator.withRootSwitchBarrier(root, () =>
+      await publish(() =>
         this.vectorStore.upsert(records.map((record, index) => ({ ...record, id: `${record.docId}#${index}` }))),
       );
     }

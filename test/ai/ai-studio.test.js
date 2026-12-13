@@ -12,6 +12,27 @@ function importStudioModule(relPath) {
 }
 
 describe('AI Studio frontend console (E10)', () => {
+  it('运行列表与详情使用 approval.id，防止重复提交并提示缺失 ID', async () => {
+    const view = fs.readFileSync(path.join(ROOT, 'app/pages/ai-studio/views/runs-view.vue'), 'utf8');
+    const handler = view.slice(view.indexOf('async function handleApproval('), view.indexOf('function prevPage('));
+    const calls = [];
+    const errors = [];
+    const handle = require('node:vm').runInNewContext(handler + '\nhandleApproval', {
+      decidingRunId: { value: '' },
+      aiApi: { decideApproval: async (...args) => calls.push(args) },
+      studioStore: { auth: 'session' },
+      ElMessage: { success() {}, error: message => errors.push(message) },
+      loadRuns: async () => {},
+      selectRun: async () => {},
+    });
+    const run = { runId: 'run', approval: { id: 'approval' } };
+    await Promise.all([handle(run, true), handle(run, true)]);
+    await handle(run, false);
+    await handle({ runId: 'run', approval: {} }, true);
+    assert.deepEqual(calls, [['run', 'approval', true, 'session'], ['run', 'approval', false, 'session']]);
+    assert.equal(errors.length, 1);
+  });
+
   describe('SSE stream parser', () => {
     it('parses chunked frames, CRLF, heartbeats, multiline data, and non-JSON payloads', async () => {
       const { createSseParser } = await importStudioModule('app/pages/ai-studio/api/sse-parser.js');

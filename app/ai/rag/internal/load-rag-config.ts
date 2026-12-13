@@ -43,7 +43,7 @@ export const DEFAULT_RAG_OPTIONS = {
     name: 'retrieve',
     description: '从私有知识库检索片段。使用片段时，在答案正文原样插入该片段的 citation 标记。',
   },
-} satisfies Required<Omit<RagOptions, 'chunker' | 'wiki' | 'source' | 'fixtures' | 'rerank' | 'acl' | 'parsers' | 'tagging' | 'requireAtomicReplace' | 'maxConcurrentWrites' | 'maxConcurrentWritesPerScope'>>;
+} satisfies Required<Omit<RagOptions, 'rebuildJobsPath' | 'chunker' | 'wiki' | 'source' | 'fixtures' | 'rerank' | 'acl' | 'parsers' | 'tagging' | 'requireAtomicReplace' | 'maxConcurrentWrites' | 'maxConcurrentWritesPerScope'>>;
 
 export interface ResolvedRagRerankOptions {
   enabled: boolean;

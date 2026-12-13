@@ -73,6 +73,96 @@ describe('P1/P2 预算计费、预留幂等、记忆代次与遥测可靠性闭�
     await rm(tmpRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 });
   });
 
+  it('共享队列跨实例接管预留，领取故障恢复后只执行一次，结算确认丢失后重启对账不重复', async () => {
+    const { FileJobStore, RunBillingService } = require('../../dist/nest-public');
+    const cfg = new ConfigService({
+      agentConfig: { threadEnabled: false },
+      ai: {
+        runtime: { jobs: { pollIntervalMs: 10 } },
+        quota: { enabled: true, budgetMode: 'hard', reserveTokensPerCall: 256, default: { dailyTokens: 256 } },
+      },
+    });
+    const agents = new AgentScannerService(cfg);
+    agents.agents.set('worker', defineAgent({ name: 'worker', prompt: 'test', tools: [], skills: [] }));
+    const skills = new SkillScannerService(cfg);
+    const tools = new ToolRegistryService(cfg);
+    const store = new InMemoryQuotaStore();
+    let calls = 0;
+    const planner = {
+      async plan() {
+        calls++;
+        return { planner: 'langchain', finalAnswer: 'ok', usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 } };
+      },
+    };
+    const create = () => {
+      const trace = new TraceService(new FileTraceStore(join(tmpRoot, 'trace')));
+      const jobs = new FileJobStore(join(tmpRoot, 'jobs.json'));
+      const quota = new QuotaService(cfg, store);
+      const orch = new LangGraphOrchestratorService(
+        agents, skills, tools, planner, new ExecutorService(skills, tools), trace,
+        new ThreadService(cfg), new CheckpointService(new FileMemoryStore(join(tmpRoot, 'mem'))),
+        new GuardrailService(cfg), cfg, quota, ...Array(8).fill(undefined), jobs,
+      );
+      return { trace, jobs, quota, orch };
+    };
+    const a = create();
+    const b = create();
+    const access = { scope: 'tenant' };
+    try {
+      a.jobs.claimNext = async () => ({ claimed: null, deadLettered: [] });
+      const cancelled = await a.orch.submit('worker', 'cancel', undefined, { scope: 'cancel' });
+      await b.orch.cancel(cancelled.runId, { scope: 'cancel' });
+      assert.equal((await b.quota.getQuotaStatus({ scope: 'cancel' })).reserved, undefined);
+
+      const orphan = await a.orch.submit('worker', 'orphan', undefined, { scope: 'orphan' });
+      a.orch.leaseService.stopRunLease(orphan.runId);
+      await a.jobs.cancelByRunId(orphan.runId);
+      await a.trace.updateRun(orphan.runId, { leaseExpiresAt: new Date(0).toISOString() });
+      assert.equal((await b.orch.find(orphan.runId)).status, 'interrupted');
+      assert.equal((await b.quota.getQuotaStatus({ scope: 'orphan' })).reserved, undefined);
+
+      const { runId } = await a.orch.submit('worker', 'hello', undefined, access);
+      a.orch.onModuleDestroy();
+      assert.equal((await b.quota.getQuotaStatus(access)).reserved.tokens, 256);
+      const claim = b.jobs.claimNext.bind(b.jobs);
+      let attempts = 0;
+      b.jobs.claimNext = async (...args) => {
+        if (!attempts++) throw new Error('simulated claim failure');
+        return claim(...args);
+      };
+      const update = b.trace.updateRun.bind(b.trace);
+      let lost = false;
+      b.trace.updateRun = (id, mutate) => update(id, record => {
+        const pending = Object.values(record.quotaSettlements || {}).some(entry => entry.reservation);
+        mutate(record);
+        if (pending && !Object.values(record.quotaSettlements).some(entry => entry.reservation)) {
+          lost = true;
+          throw new Error('simulated confirmation failure');
+        }
+      });
+      b.orch.schedulerService.startPolling();
+      for (let i = 0; i < 120 && (await b.trace.load(runId)).status !== 'succeeded'; i++) await delay(15);
+      const final = await b.trace.load(runId);
+      assert.equal(final.status, 'succeeded', JSON.stringify(final.failure));
+      assert.equal(calls, 1);
+      assert.equal(lost, true);
+      assert.equal(final.quotaBilled.tokens, 10);
+      b.orch.onModuleDestroy();
+      const quota = new QuotaService(cfg, store);
+      const billing = new RunBillingService(cfg, a.trace, agents, quota);
+      await billing.reconcilePendingQuota(runId);
+      await billing.reconcilePendingQuota(runId);
+      const status = await quota.getQuotaStatus(access);
+      assert.equal(status.used.tokens, 10);
+      assert.equal(status.reserved, undefined);
+      assert.equal(Object.values((await a.trace.load(runId)).quotaSettlements)[0].reservation, undefined);
+      billing.dispose();
+    } finally {
+      a.orch.onModuleDestroy();
+      b.orch.onModuleDestroy();
+    }
+  });
+
   describe('1. 子 Agent 运行树共享预算账户（不漏计、不重复计费、硬预算拦截）', () => {
     it('soft 模式下父 Agent (20 Token) + 子 Agent (1500 Token) 均准确计入租户配额（总计 1520）', async () => {
       const cfg = new ConfigService({

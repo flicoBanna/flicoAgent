@@ -52,6 +52,10 @@ export class FileVectorStore implements VectorStore {
       : join(targetPath, 'index.json');
   }
 
+  get rebuildJobsPath(): string {
+    return this.filePath + '.rebuild-jobs';
+  }
+
   private ensureLoaded(): Promise<void> {
     if (!this.loading) {
       this.loading = this.syncFromDisk(false).finally(() => {

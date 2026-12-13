@@ -1559,6 +1559,59 @@ describe('E11 RAG 多格式解析、增量入库、异步重建与智能打标�
       }
     });
 
+    it('跨实例重建跳过扫描后已更新的文档，保留最新原文和切片', async () => {
+      const workDir = await mkdtemp(join(tmpdir(), 'flico-rebuild-'));
+      try {
+        const dir = join(workDir, 'docs');
+        await mkdir(dir);
+        await writeFile(join(dir, 'policy.md'), 'old policy');
+        const file = join(workDir, 'vectors.json');
+        const source = directoryRagSource(dir);
+        const writer = new RetrieverService(new FileVectorStore(file), makeConfig({
+          ai: { embedding: { use: deterministicEmbedder() } },
+        }), source);
+        const store = new FileVectorStore(file);
+        const reader = new RetrieverService(store, makeConfig({
+          ai: {
+            embedding: {
+              use: {
+                async embed(texts) {
+                  await writer.upsertDocument({ docId: 'policy.md', content: 'new policy', persistSource: true });
+                  return deterministicEmbedder().embed(texts);
+                },
+              },
+            },
+          },
+        }), source);
+        const result = await reader.rebuild();
+        assert.deepEqual(result.skipped, ['policy.md']);
+        assert.equal(await readFile(join(dir, 'policy.md'), 'utf8'), 'new policy');
+        assert.deepEqual((await store.listChunks(source.key)).map(item => item.text), ['new policy']);
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    });
+
+    it('空目录扫描后并发新增的文档不会被空快照清除', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'flico-empty-'));
+      try {
+        const store = new FileVectorStore(join(dir, 'vectors.json'));
+        const config = makeConfig({ ai: { embedding: { use: deterministicEmbedder() } } });
+        const writer = new RetrieverService(store, config, directoryRagSource(dir));
+        const reader = new RetrieverService(store, config, {
+          key: dir,
+          async documents() {
+            await writer.upsertDocument({ docId: 'new.md', content: 'new doc' });
+            return [];
+          },
+        });
+        await reader.rebuild();
+        assert.deepEqual((await store.listChunks(dir)).map(item => item.text), ['new doc']);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
     it('J03 修复回归：多检索实例共享向量存储或文件索引并发上传同名新 docId 时严格互斥，禁止后写入租户覆盖先写入租户', async () => {
       const workDir = await mkdtemp(join(tmpdir(), 'flico-j03-rag-'));
       try {

@@ -626,6 +626,13 @@ export interface TraceRun extends RunResult {
     userId?: string;
     accessQuota?: QuotaLimits;
   };
+  /** 排队和等待线程期间保留，执行前按运行所有权原子转交。 */
+  admissionReservation?: import('../governance/quota.interface').QuotaReservation;
+  quotaSettlements?: Record<string, {
+    reservation?: import('../governance/quota.interface').QuotaReservation;
+    tokens: number;
+    cost: number;
+  }>;
   /** 内部已计入配额系统的累计用量基线（供暂停/恢复/取消/失败按增量精准记账，对外自动剥离） */
   quotaBilled?: {
     tokens: number;

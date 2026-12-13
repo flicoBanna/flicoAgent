@@ -213,7 +213,6 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
   private readonly approvalService: RunApprovalService;
   private readonly schedulerService: RunSchedulerService;
   private readonly hookRegistry: RuntimeHookRegistry;
-  private readonly pendingAdmissionReservations = new Map<string, QuotaReservation>();
 
   constructor(
     private readonly agents: AgentScannerService,
@@ -485,6 +484,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     try {
       run = await this.trace.createRun(agentName, input, resolvedThreadId, { scope: access?.scope }, {
         status: 'queued',
+        ...(admissionReservation ? { admissionReservation } : {}),
         workerId: this.leaseService.getWorkerId(),
         fencingToken: 0,
         leaseExpiresAt: this.leaseService.nextLeaseExpiresAt(),
@@ -495,10 +495,6 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     } catch (err) {
       await this.quotaService?.settleReservation(admissionReservation, {}).catch(() => undefined);
       throw err;
-    }
-
-    if (admissionReservation) {
-      this.pendingAdmissionReservations.set(run.runId, admissionReservation);
     }
 
     try {
@@ -513,9 +509,9 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         access,
       });
     } catch (error) {
-      this.pendingAdmissionReservations.delete(run.runId);
       await this.quotaService?.settleReservation(admissionReservation, {}).catch(() => undefined);
       await this.trace.updateRun(run.runId, (record) => {
+        delete record.admissionReservation;
         record.status = 'failed';
         record.failure = { code: 'QUEUE_REJECTED', message: error instanceof Error ? error.message : 'Queue rejected' };
         delete record.leaseExpiresAt;
@@ -601,11 +597,6 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       delete record.executionCheckpoint;
       delete record.leaseExpiresAt;
     });
-    const leftoverAdmission = this.pendingAdmissionReservations.get(runId);
-    if (leftoverAdmission) {
-      this.pendingAdmissionReservations.delete(runId);
-      await this.quotaService?.settleReservation(leftoverAdmission, {}).catch(() => undefined);
-    }
     await this.billingService.flushReservedQuotaDelta(updated, reservedQuota);
     if (previousStatus === 'waiting_approval' || (previousStatus === 'queued' && hadContinuation)) {
       this.telemetry?.recordWaitingRunCancelled({
@@ -732,9 +723,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       access,
       workerId: this.leaseService.getWorkerId(),
       findRun: (id, acc) => this.find(id, acc),
-      isLocallyActive: async id => (
-        this.leaseService.isLocallyActive(id) || await this.schedulerService.hasRecoverableJob(id)
-      ),
+      isLocallyActive: id => this.leaseService.isLocallyActive(id),
       listener,
     });
   }
@@ -811,27 +800,17 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
   }
 
   onModuleDestroy(): void {
-    for (const reservation of this.pendingAdmissionReservations.values()) {
-      void this.quotaService?.settleReservation(reservation, {}).catch(() => undefined);
-    }
-    this.pendingAdmissionReservations.clear();
     this.billingService.dispose();
     this.schedulerService.dispose();
     this.subscriptionService.dispose();
     this.leaseService.dispose();
   }
 
-  private async releasePendingAdmission(runId: string): Promise<void> {
-    const reservation = this.pendingAdmissionReservations.get(runId);
-    if (!reservation) return;
-    this.pendingAdmissionReservations.delete(runId);
-    await this.quotaService?.settleReservation(reservation, {}).catch(() => undefined);
-  }
-
   private async executeBackgroundJob(job: BackgroundJobRecord, signal: AbortSignal): Promise<void> {
     const claimVersion = typeof job.version === 'number' && job.version > 0 ? job.version : Math.max(1, job.attempts);
-    const admissionReservation = this.pendingAdmissionReservations.get(job.runId);
-    this.pendingAdmissionReservations.delete(job.runId);
+    let admissionReservation: QuotaReservation | undefined;
+    let waitingLease: { signal: AbortSignal; stop: () => void } | undefined;
+    const stopWaiting = () => waitingLease?.stop();
     try {
       if (job.kind === 'resume') {
         const started = await this.markRunning(job.runId, true, { jobId: job.jobId, version: claimVersion });
@@ -880,14 +859,37 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         workerId: started.workerId ?? this.leaseService.getWorkerId(),
         fencingToken: started.fencingToken ?? 1,
       };
+      // 等待前序轮次时仍在共享记录保留凭据。仅当前所有者可在实际执行前取走。
+      const pending = started.admissionReservation;
+      if (pending && (pending.expiresAt ?? Infinity) > Date.now()) {
+        waitingLease = await this.quotaService?.maintainReservation(pending);
+        signal.addEventListener('abort', stopWaiting, { once: true });
+        signal.throwIfAborted();
+      }
+      const takeAdmission = async () => {
+        if (!pending) return undefined;
+        signal.throwIfAborted();
+        waitingLease?.signal.throwIfAborted();
+        await this.trace.updateRun(job.runId, record => {
+          if (!isOwnedBy(record, ownership) || record.status !== 'running'
+            || record.admissionReservation?.id !== pending.id) {
+            throw new LeaseLostError(job.runId, ownership.workerId, ownership.fencingToken);
+          }
+          delete record.admissionReservation;
+        });
+        signal.removeEventListener('abort', stopWaiting);
+        admissionReservation = pending;
+        delete started.admissionReservation;
+        return pending;
+      };
       if (started.executionCheckpoint) {
-        const task = () => this.resumeFromExecutionCheckpoint(
+        const task = async () => this.resumeFromExecutionCheckpoint(
           agent,
           started,
           started.executionCheckpoint!,
           signal,
           ownership,
-          admissionReservation,
+          await takeAdmission(),
         );
         if (started.executionCheckpoint.threadEnabled && started.executionCheckpoint.checkpointId && typeof this.checkpointService?.runTurn === 'function') {
           await this.checkpointService.runTurn(started.executionCheckpoint.checkpointId, task);
@@ -899,7 +901,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
 
       const budget = this.createDelegationBudget(agent, job.access);
       const quotaAccess = this.extractQuotaAccess(job.access);
-      const task = () => this.executeRun(
+      const task = async () => this.executeRun(
         agent,
         started,
         budget,
@@ -911,7 +913,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         undefined,
         job.access?.agents,
         ownership,
-        admissionReservation,
+        await takeAdmission(),
       );
       if (job.threadEnabled && job.checkpointId && typeof this.checkpointService?.runTurn === 'function') {
         await this.checkpointService.runTurn(job.checkpointId, task);
@@ -919,6 +921,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         await task();
       }
     } finally {
+      signal.removeEventListener('abort', stopWaiting);
+      stopWaiting();
       if (admissionReservation && !admissionReservation.settled) {
         await this.quotaService?.settleReservation(admissionReservation, {}).catch(() => undefined);
       }
@@ -927,7 +931,6 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
   }
 
   private async handleDeadLetterJob(job: BackgroundJobRecord): Promise<void> {
-    await this.releasePendingAdmission(job.runId);
     if (typeof this.trace?.updateRun !== 'function') {
       return;
     }
@@ -970,6 +973,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     let claimed = false;
     let assignedFencing = 0;
     const updated = await this.trace.updateRun(runId, (record) => {
+      claimed = false;
       if (TERMINAL_STATUSES.has(record.status ?? 'running') && record.status !== 'interrupted' && record.status !== 'failed') {
         return;
       }
@@ -1093,7 +1097,6 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     emit?: (event: RuntimeEvent) => void | Promise<void>,
     ownership?: RunOwnership,
   ): Promise<void> {
-    await this.releasePendingAdmission(runId);
     if (isLeaseLostError(error, signal)) {
       return;
     }

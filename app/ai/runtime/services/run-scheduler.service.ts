@@ -136,7 +136,7 @@ export class RunSchedulerService implements OnModuleInit, OnModuleDestroy {
     }
     const opts = this.resolveJobOptions();
     this.pollTimer = setInterval(() => {
-      void this.drainNow();
+      this.scheduleDrain();
     }, opts.pollIntervalMs);
     this.pollTimer.unref?.();
 
@@ -213,7 +213,7 @@ export class RunSchedulerService implements OnModuleInit, OnModuleDestroy {
 
     this.startPolling();
     if (this.runningCount < opts.maxConcurrentRuns) {
-      void this.drainNow();
+      this.scheduleDrain();
     }
     return job;
   }
@@ -256,12 +256,28 @@ export class RunSchedulerService implements OnModuleInit, OnModuleDestroy {
     const requeued = await this.jobStore.requeueDeadLetter(jobId);
     if (requeued) {
       this.startPolling();
-      void this.drainNow();
+      this.scheduleDrain();
     }
     return requeued;
   }
 
   /** 在并发额度内领取可执行任务；防止同一实例重入领取循环。 */
+  private failures = 0;
+  private retryAt = 0;
+
+  private scheduleDrain(): void {
+    if (this.disposed || this.draining || !this.handler || Date.now() < this.retryAt) return;
+    void this.drainNow().then(() => {
+      this.failures = 0;
+      this.retryAt = 0;
+    }, error => {
+      const base = Math.max(100, this.resolveJobOptions().pollIntervalMs);
+      const delay = Math.ceil(Math.min(30000, base * 2 ** Math.min(this.failures++, 9) * (1 + Math.random())));
+      this.retryAt = Date.now() + delay;
+      console.error('[RunScheduler] Queue drain failed', { failures: this.failures, delay }, error);
+    });
+  }
+
   async drainNow(): Promise<void> {
     if (this.disposed || this.draining || !this.handler) {
       return;
@@ -380,17 +396,17 @@ export class RunSchedulerService implements OnModuleInit, OnModuleDestroy {
         this.runningCount--;
         if (!this.disposed) {
           if (!controller.signal.aborted) {
-            void this.drainNow();
+            this.scheduleDrain();
           } else if (!this.abortDrainTimer) {
             this.abortDrainTimer = setTimeout(() => {
               this.abortDrainTimer = undefined;
-              void this.drainNow();
+              this.scheduleDrain();
             }, Math.min(25, pollIntervalMs));
             this.abortDrainTimer.unref?.();
           }
         }
       }
-    })();
+    })().catch(error => console.error('[RunScheduler] Job cleanup failed', error));
   }
 
   /** 停止调度并取消活跃执行；关闭期间保留任务供其他实例在租约到期后接管。 */

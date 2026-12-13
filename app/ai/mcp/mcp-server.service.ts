@@ -732,7 +732,7 @@ export class McpServerService {
         scope: _s,
         workerId: _w,
         leaseExpiresAt: _l,
-        quotaContext: _qc,
+        admissionReservation: _admission, quotaSettlements: _settlements, quotaContext: _qc,
         quotaBilled: _qb,
         continuation: _c,
         ...publicTrace

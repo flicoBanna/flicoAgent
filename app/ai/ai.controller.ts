@@ -1631,7 +1631,8 @@ export class AiController {
         code: 40402,
       }, HttpStatus.OK);
     }
-    const { scope: _scope, workerId: _workerId, leaseExpiresAt: _lease, continuation: _continuation, ...trace } = run;
+    const { scope: _scope, workerId: _workerId, leaseExpiresAt: _lease, continuation: _continuation,
+      admissionReservation: _admission, quotaSettlements: _settlements, ...trace } = run;
     return trace;
   }
 }

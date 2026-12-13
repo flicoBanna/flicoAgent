@@ -327,6 +327,8 @@ export interface RagSourceOptions {
  * RAG 检索增强可配置选项 (RagOptions)
  */
 export interface RagOptions {
+  /** 多副本共享的可写任务目录，所有副本需挂载同一文件系统。 */
+  rebuildJobsPath?: string;
   mode?: RagMode;
   wiki?: {
     /** ai.llm.models 中用于编译 Wiki 的模型，默认使用 ai.llm.default。 */

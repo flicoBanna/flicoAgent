@@ -255,6 +255,7 @@ export interface VectorStoreCapabilities {
  * 统一管理文档切片的高维向量与元数据存储，支撑 RAG 近邻相似度查询。
  */
 export interface VectorStore {
+  readonly rebuildJobsPath?: string;
   /** 驱动原子性能力声明（便于运行时拒绝不安全的先删后写降级） */
   readonly capabilities?: VectorStoreCapabilities;
   /**

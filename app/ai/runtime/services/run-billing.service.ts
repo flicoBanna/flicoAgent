@@ -230,20 +230,57 @@ export class RunBillingService {
     const tokens = validUsage?.totalTokens ?? 0;
     const totalCost = cost?.totalCost ?? 0;
 
-    await this.quotaService.settleReservation(params.reservation, {
-      ...(tokens > 0 ? { tokens } : {}),
-      ...(totalCost > 0 ? { cost: totalCost } : {}),
-    });
+    const { runId, reservation } = params;
+    const actual = { tokens, cost: totalCost };
+    if (!runId || (!tokens && !totalCost) || !this.trace?.updateRun) {
+      await this.quotaService.settleReservation(reservation, actual);
+      return;
+    }
 
-    if (params.runId && (tokens > 0 || totalCost > 0) && typeof this.trace?.updateRun === 'function') {
-      await this.trace.updateRun(params.runId, (record) => {
-        const billedTokens = record.quotaBilled?.tokens ?? 0;
-        const billedCost = record.quotaBilled?.cost ?? 0;
-        record.quotaBilled = {
-          tokens: billedTokens + tokens,
-          cost: Number((billedCost + totalCost).toFixed(6)),
-        };
-      }).catch(() => undefined);
+    // 先持久化计费认领和预留凭据。即使入账后的确认丢失，也只会重放同一 reservationId。
+    const claim = () => this.trace!.updateRun(runId, record => {
+      const ledger = record.quotaSettlements ??= {};
+      if (ledger[reservation.id]) return;
+      ledger[reservation.id] = { ...actual, reservation: structuredClone(reservation) };
+      record.quotaBilled = {
+        tokens: (record.quotaBilled?.tokens ?? 0) + tokens,
+        cost: Number(((record.quotaBilled?.cost ?? 0) + totalCost).toFixed(6)),
+      };
+    });
+    await claim().catch(claim);
+    try {
+      await this.confirmSettlement(runId, reservation, actual);
+    } catch {
+      // 持久化凭据负责重试，防止外围 finally 再以零用量释放同一预留。
+      reservation.settled = true;
+      this.pendingQuotaRuns.add(runId);
+    }
+  }
+
+  private async confirmSettlement(
+    runId: string, reservation: QuotaReservation, actual: { tokens: number; cost: number },
+  ): Promise<void> {
+    await this.quotaService!.settleReservation(reservation, actual);
+    await this.trace!.updateRun(runId, record => {
+      const entry = record.quotaSettlements?.[reservation.id];
+      if (entry) delete entry.reservation;
+    });
+  }
+
+  private hasPendingSettlement(run: TraceRun): boolean {
+    return Object.values(run.quotaSettlements ?? {}).some(entry => entry.reservation);
+  }
+
+  private async retrySettlements(run: Pick<TraceRun, 'runId' | 'quotaSettlements'>): Promise<void> {
+    if (!this.quotaService) return;
+    for (const entry of Object.values(run.quotaSettlements ?? {})) {
+      if (!entry.reservation) continue;
+      try {
+        await this.confirmSettlement(run.runId, structuredClone(entry.reservation), { tokens: entry.tokens, cost: entry.cost });
+        delete entry.reservation;
+      } catch {
+        this.pendingQuotaRuns.add(run.runId);
+      }
     }
   }
 
@@ -266,6 +303,13 @@ export class RunBillingService {
     if (usageByPurpose) record.usageByPurpose = usageByPurpose;
     if (!this.quotaService) {
       return null;
+    }
+    // 未被领取的任务转入终态时，同一事务登记零用量释放，失败可按原 ID 重放。
+    if (record.admissionReservation) {
+      const reservation = record.admissionReservation;
+      const ledger = record.quotaSettlements ??= {};
+      ledger[reservation.id] ??= { reservation, tokens: 0, cost: 0 };
+      delete record.admissionReservation;
     }
     const totalTokens = usage?.totalTokens ?? 0;
     const totalCost = cost?.totalCost ?? 0;
@@ -311,9 +355,10 @@ export class RunBillingService {
 
   /** 将已认领的用量差额写入配额存储，并处理失败后的补偿状态。 */
   async flushReservedQuotaDelta(
-    run: Pick<TraceRun, 'runId' | 'scope' | 'agent'>,
+    run: Pick<TraceRun, 'runId' | 'scope' | 'agent' | 'quotaSettlements'>,
     delta: ReservedQuotaDelta | null,
   ): Promise<boolean> {
+    await this.retrySettlements(run);
     if (!delta || (delta.tokens <= 0 && delta.cost <= 0) || !this.quotaService) {
       return true;
     }
@@ -377,11 +422,12 @@ export class RunBillingService {
       return null;
     }
     if (!delta) {
-      this.pendingQuotaRuns.delete(runId);
+      await this.retrySettlements(updated);
+      if (!this.hasPendingSettlement(updated)) this.pendingQuotaRuns.delete(runId);
       return updated;
     }
     const flushed = await this.flushReservedQuotaDelta(updated, delta);
-    if (flushed) {
+    if (flushed && !this.hasPendingSettlement(updated)) {
       this.pendingQuotaRuns.delete(runId);
       return updated;
     }
@@ -401,7 +447,7 @@ export class RunBillingService {
     const totalCost = run.cost?.totalCost ?? 0;
     const billedTokens = run.quotaBilled?.tokens ?? 0;
     const billedCost = run.quotaBilled?.cost ?? 0;
-    if (totalTokens <= billedTokens && totalCost <= billedCost) {
+    if (totalTokens <= billedTokens && totalCost <= billedCost && !this.hasPendingSettlement(run)) {
       return run;
     }
     return (await this.reconcileSingleRunQuota(run.runId)) ?? run;

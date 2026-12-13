@@ -52,6 +52,14 @@ Redis hard budgets require `EVAL` to commit usage and the settlement receipt tog
 
 MySQL and PostgreSQL checkpoints preserve versions and use conditional writes, including unique-key coordination of first writes. Stale concurrent saves return `409` with code `THREAD_VERSION_CONFLICT`. Custom `MemoryStore` implementations can declare `supportsOptimisticConcurrency: true` and enforce `expectedVersion` in `save`. Reload the thread before deciding whether to retry a conflict. Deleting a long-term fact advances the extraction generation so tasks started before deletion cannot restore stale facts.
 
+### Multi-instance recovery in 1.0.10
+
+Share the queue, Trace and a quota store supporting renewal and idempotent settlement. Queued and remote SSE subscriptions check Trace every 250 ms by default. Set `ai.runtime.remoteSubscribePollMs` to tune the interval. Workers renew hard-budget reservations while waiting for the preceding thread turn. MySQL queue and archive tables retry initialization independently on the next access.
+
+File vector stores persist asynchronous rebuilds beside the index in `<index-file>.rebuild-jobs`. Set `ai.rag.rebuildJobsPath` for other drivers, which otherwise keep jobs in memory per store object. Mount the same writable directory on all replicas with exclusive file creation and atomic rename support. Use matching source keys, document paths, vector stores and embedding settings. Isolate each environment and restrict access to service accounts. Keep the job directory outside the source tree.
+
+Nest checks for abandoned jobs at startup and every 10 seconds. After 30 seconds without progress and expiry of the execution lock, a worker can restart the scan under the same job ID. Embedding calls can repeat. Each job directory retains all active jobs and the 20 most recent terminal jobs.
+
 ## RAG Knowledge Base
 
 Configure `ai.embedding`, the document source, and the vector store, then call `POST /api/ai/rag/rebuild` to build the index. Sources and indexes are configured independently. When an Agent enables the built-in `retrieve` tool, Agent retrieval and preview share the exact same configured index.

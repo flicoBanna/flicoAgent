@@ -416,10 +416,15 @@ async function handleCancelRun(row) {
 }
 
 async function handleApproval(runItem, approved) {
-  if (!runItem || !runItem.runId || !runItem.approval || !runItem.approval.approvalId) return;
+  if (decidingRunId.value) return;
+  const approvalId = runItem?.approval?.id;
+  if (!runItem?.runId || !approvalId) {
+    ElMessage.error('缺少运行或审批 ID，请刷新后重试');
+    return;
+  }
   decidingRunId.value = runItem.runId;
   try {
-    await aiApi.decideApproval(runItem.runId, runItem.approval.approvalId, approved, studioStore.auth);
+    await aiApi.decideApproval(runItem.runId, approvalId, approved, studioStore.auth);
     ElMessage.success(approved ? '已批准该能力调用，运行将自动恢复' : '已拒绝该能力调用');
     await loadRuns();
     await selectRun(runItem.runId);

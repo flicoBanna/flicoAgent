@@ -16,6 +16,7 @@ export interface RunSubscriptionEvent {
 interface RunSubscriber {
   dispatch: (event: RunSubscriptionEvent) => void;
   ensurePolling: () => void;
+  close: () => void;
 }
 
 /** 清理运行内部状态，只返回公共响应允许展示的字段。 */
@@ -27,7 +28,7 @@ export function sanitizePublicRunDetail(run: TraceRun): RunResult & RunSummary {
     lastJobId: _lastJobId,
     lastJobVersion: _lastJobVersion,
     leaseExpiresAt: _lease,
-    quotaContext: _quotaContext,
+    admissionReservation: _admission, quotaSettlements: _settlements, quotaContext: _quotaContext,
     quotaBilled: _quotaBilled,
     continuation: _continuation,
     executionCheckpoint: _executionCheckpoint,
@@ -65,7 +66,7 @@ export class RunSubscriptionService {
     isLocallyActive: (runId: string) => boolean | Promise<boolean>;
     listener: (event: RunSubscriptionEvent) => void;
   }): Promise<() => void> {
-    const { run, after, access, workerId, findRun, isLocallyActive, listener } = params;
+    const { run, after, access, findRun, isLocallyActive, listener } = params;
     const runId = run.runId;
     const status = run.status ?? 'succeeded';
     let sentStepCount = Math.max(0, after);
@@ -74,7 +75,7 @@ export class RunSubscriptionService {
     let closed = false;
     let pollTimer: NodeJS.Timeout | undefined;
     let polling = false;
-    let localActive = Boolean(await Promise.resolve(isLocallyActive(runId)));
+    let revision = 0;
 
     const stopPolling = () => {
       if (pollTimer) {
@@ -103,11 +104,14 @@ export class RunSubscriptionService {
         polling = true;
         void (async () => {
           try {
-            localActive = Boolean(await Promise.resolve(isLocallyActive(runId)));
-            if (localActive && lastStatus !== 'waiting_approval') {
+            const observed = revision;
+            const localActive = await isLocallyActive(runId);
+            if (localActive && lastStatus === 'running') {
               return;
             }
             const latest = await findRun(runId, access);
+            // 查询期间本机可能已接管并发出新事件，丢弃过期快照。
+            if (observed !== revision) return;
             if (!latest || closed) {
               cleanup();
               return;
@@ -152,6 +156,7 @@ export class RunSubscriptionService {
         const payload = event.data as { sequence?: number } | undefined;
         const seq = typeof payload?.sequence === 'number' ? payload.sequence : sentStepCount + 1;
         if (seq <= sentStepCount) return;
+        revision++;
         sentStepCount = seq;
         listener({ ...event, id: event.id ?? String(seq) });
         return;
@@ -161,30 +166,19 @@ export class RunSubscriptionService {
         const nextStatus = payload?.status;
         const nextApprovalId = payload?.approval?.id;
         if (nextStatus && nextStatus === lastStatus && nextApprovalId === lastApprovalId) {
-          if (nextStatus === 'waiting_approval') {
-            startPolling();
-          }
           return;
         }
         if (nextStatus) {
+          revision++;
           lastStatus = nextStatus;
           lastApprovalId = nextApprovalId;
-          if (nextStatus === 'waiting_approval') {
-            startPolling();
-          } else if (nextStatus === 'queued' || nextStatus === 'running') {
-            if (localActive) {
-              stopPolling();
-            } else {
-              startPolling();
-            }
-          }
         }
         listener({ ...event, id: event.id ?? `${sentStepCount}:status:${nextStatus ?? lastStatus}` });
         return;
       }
       if (event.event === 'done') {
-        listener({ ...event, id: event.id ?? `${sentStepCount}:done` });
         cleanup();
+        listener({ ...event, id: event.id ?? `${sentStepCount}:done` });
         return;
       }
       listener(event);
@@ -192,12 +186,8 @@ export class RunSubscriptionService {
 
     const subscriber: RunSubscriber = {
       dispatch,
-      ensurePolling: () => {
-        localActive = false;
-        if (!closed && (!localActive || lastStatus === 'waiting_approval')) {
-          startPolling();
-        }
-      },
+      ensurePolling: startPolling,
+      close: cleanup,
     };
 
     listener({ id: `${sentStepCount}:start`, event: 'start', data: { runId: run.runId, status } });
@@ -234,9 +224,8 @@ export class RunSubscriptionService {
     }
     set.add(subscriber);
 
-    if (!localActive || run.workerId !== workerId || status === 'waiting_approval') {
-      startPolling();
-    }
+    // 本机执行时仅核对控制器，丢失所有权后自动转读共享 Trace。
+    startPolling();
 
     return cleanup;
   }
@@ -272,6 +261,9 @@ export class RunSubscriptionService {
 
   /** 停止订阅轮询并清空本机监听器，供应用关闭时清理。 */
   dispose(): void {
+    for (const listeners of this.subscribers.values()) {
+      for (const subscriber of listeners) subscriber.close();
+    }
     for (const timer of this.subscriptionTimers) {
       clearInterval(timer);
     }

@@ -9,6 +9,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+type TraceSummary = Pick<TraceRun, 'runId' | 'scope' | 'agent' | 'createdAt'> & {
+  file: string;
+  signature: string;
+};
+
 export interface FileTraceStoreOptions {
   lockTtlMs?: number;
   lockTimeoutMs?: number;
@@ -99,6 +104,7 @@ export class FileTraceStore implements TraceStore {
     // 先写入唯一临时文件，再原子替换目标文件，避免并发写冲突。
     await writeFile(temporary, JSON.stringify(run, null, 2), 'utf8');
     await rename(temporary, target);
+    if (this.summaries) this.summaries.stamp = '';
   }
 
   async withRunLock<T>(runId: string, task: () => Promise<T>): Promise<T> {
@@ -211,44 +217,90 @@ export class FileTraceStore implements TraceStore {
     });
   }
 
-  async list(query: TraceListQuery): Promise<TraceRun[]> {
-    let files: string[];
+  // save() publishes by rename, so directory metadata also detects other writers.
+  private summaries?: {
+    stamp: string;
+    byFile: Map<string, TraceSummary>;
+    byScope: Map<TraceRun['scope'], TraceSummary[]>;
+  };
+
+  private async directoryStamp(): Promise<string> {
+    const info = await stat(this.rootDir, { bigint: true });
+    return `${info.ino}:${info.mtimeNs}:${info.ctimeNs}`;
+  }
+
+  private async readTraceFile(file: string): Promise<TraceRun | undefined> {
     try {
-      files = await readdir(this.rootDir);
+      const run = JSON.parse(await readFile(join(this.rootDir, file), 'utf8'));
+      if (typeof run?.runId === 'string') return run;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return [];
-      }
-      throw error;
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
+    return undefined;
+  }
 
-    const runs: TraceRun[] = [];
-    for (const file of files) {
-      if (!file.endsWith('.json') || file.endsWith('.tmp')) {
-        continue;
-      }
-      try {
-        const content = await readFile(join(this.rootDir, file), 'utf8');
-        const parsed = JSON.parse(content) as TraceRun;
-        if (!parsed || typeof parsed.runId !== 'string') continue;
-        if (parsed.runId === 'default' && parsed.agent === 'default' && parsed.scope === undefined) continue;
-        if (parsed.scope !== query.scope) continue;
-        if (query.agents && !query.agents.includes(parsed.agent)) continue;
-        runs.push(parsed);
-      } catch {
-        // 忽略并发删除或损坏的文件
-      }
+  private async listSummaries() {
+    const stamp = await this.directoryStamp();
+    if (this.summaries?.stamp === stamp) return this.summaries.byScope;
+    const files = (await readdir(this.rootDir)).filter(file => file.endsWith('.json'));
+    const previous = this.summaries?.byFile;
+    const byFile = new Map<string, TraceSummary>();
+    const byScope = new Map<TraceRun['scope'], TraceSummary[]>();
+    for (let i = 0; i < files.length; i += 32) {
+      await Promise.all(files.slice(i, i + 32).map(async file => {
+        const info = await stat(join(this.rootDir, file), { bigint: true }).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+          return undefined;
+        });
+        if (!info?.isFile()) return;
+        const signature = `${info.ino}:${info.ctimeNs}:${info.size}`;
+        const cached = previous?.get(file);
+        if (cached?.signature === signature) {
+          byFile.set(file, cached);
+          return;
+        }
+        const run = await this.readTraceFile(file);
+        if (!run) return;
+        const { runId, agent, scope, createdAt } = run;
+        if (runId === 'default' && agent === 'default' && scope === undefined) return;
+        byFile.set(file, { file, signature, runId, agent, scope, createdAt });
+      }));
     }
+    for (const entry of byFile.values()) {
+      const entries = byScope.get(entry.scope) ?? [];
+      entries.push(entry);
+      byScope.set(entry.scope, entries);
+    }
+    for (const entries of byScope.values()) {
+      entries.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.runId.localeCompare(a.runId));
+    }
+    if (stamp === await this.directoryStamp()) this.summaries = { stamp, byFile, byScope };
+    return byScope;
+  }
 
-    runs.sort((a, b) => {
-      const timeDiff = Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '');
-      if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
-      return b.runId.localeCompare(a.runId);
-    });
-
-    const offset = Math.max(0, Math.floor(query.offset || 0));
+  async list(query: TraceListQuery): Promise<TraceRun[]> {
     const limit = Math.max(0, Math.floor(query.limit || 0));
-    return runs.slice(offset, offset + limit);
+    if (!limit) return [];
+    let skip = Math.max(0, Math.floor(query.offset || 0));
+    const matches = (run: Pick<TraceRun, 'scope' | 'agent'>) =>
+      run.scope === query.scope && (!query.agents || query.agents.includes(run.agent));
+    const page: TraceRun[] = [];
+    try {
+      for (const entry of (await this.listSummaries()).get(query.scope) ?? []) {
+        if (!matches(entry)) continue;
+        if (skip > 0) {
+          skip--;
+          continue;
+        }
+        const run = await this.readTraceFile(entry.file);
+        // Recheck visibility in case another process replaced the file.
+        if (run && matches(run)) page.push(run);
+        if (page.length === limit) break;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    return page;
   }
 
   /**

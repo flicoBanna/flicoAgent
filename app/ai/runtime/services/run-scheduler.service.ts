@@ -237,6 +237,7 @@ export class RunSchedulerService implements OnModuleInit, OnModuleDestroy {
 
   /** 检查运行是否还有排队或执行中的持久化任务，用于孤儿判定。 */
   async hasRecoverableJob(runId: string): Promise<boolean> {
+    if (this.jobStore.hasActiveJob) return this.jobStore.hasActiveJob(runId);
     const jobs = await this.jobStore.list({ status: ['queued', 'running'] });
     return jobs.some(job => job.runId === runId);
   }

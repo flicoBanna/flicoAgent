@@ -15,10 +15,6 @@ module.exports = {
 
           return 'assets/[name]-[hash][extname]';
         },
-        manualChunks(id) {
-          if (/node_modules/.test(id)) return 'vendor';
-          if (/common|widgets/.test(id)) return 'common';
-        },
       },
     },
   },

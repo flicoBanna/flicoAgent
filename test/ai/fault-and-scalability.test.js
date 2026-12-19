@@ -623,6 +623,26 @@ describe('故障注入、队列扩展性、连接隔离、MCP 刷新、RAG 隔�
   });
 
   describe('1. 队列扩展性（Redis 按任务分键+ZSET索引 / MySQL SKIP LOCKED 短事务 / 终态归档与保留期）', () => {
+    it('Redis pages filter summaries before reading records and check activity by run', async () => {
+      const redis = createZsetRedisMock();
+      const store = new RedisJobStore(redis, { namespace: 'pages' });
+      for (let i = 0; i < 40; i++) {
+        const time = new Date(i + 1).toISOString();
+        await store.enqueue({ jobId: 'j' + i, runId: 'r' + i, status: 'queued', createdAt: time,
+          updatedAt: time, access: { scope: i % 2 ? 'a' : 'b' } });
+      }
+      redis.opsLog.length = 0;
+      const page = await store.list({ status: 'queued', scope: 'a', offset: 1, limit: 2 });
+      assert.deepEqual(page.map(job => job.jobId), ['j37', 'j35']);
+      const reads = () => redis.opsLog.flatMap(op => op.keys || []).filter(key => key.includes(':job:'));
+      assert.ok(reads().length < 16);
+      redis.opsLog.length = 0;
+      assert.ok(await store.hasActiveJob('r37'));
+      assert.equal(reads().length, 1);
+      await store.cancel('j37');
+      assert.equal(await store.hasActiveJob('r37'), false);
+    });
+
     it('RedisJobStore 按任务分键存储且不写入整体 state，renewLease 仅读写单任务，支持 ZSET 索引领取与归档清理', async () => {
       const redis = createZsetRedisMock();
       const store = new RedisJobStore(redis, { namespace: 'scale-redis', terminalRetentionMs: 5000 });

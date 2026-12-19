@@ -1,6 +1,6 @@
 {
   "name": "@flicoh/agent",
-  "version": "1.0.9",
+  "version": "1.1.0",
   "main": "index.js",
   "files": [
     "dist",
@@ -36,7 +36,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git@github.com:flicoH/flicoAgent.git"
+    "url": "git+https://github.com/flicoBanna/flicoAgent.git"
   },
   "author": "flicoH",
   "license": "ISC",

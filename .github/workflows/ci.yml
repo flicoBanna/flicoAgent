@@ -35,3 +35,6 @@ jobs:
 
       - name: Verify packed npm artifact & public entrypoints
         run: npm run verify:package
+
+      - name: Report production entry sizes
+        run: node -e "require('./index').frontendBuild('production')"

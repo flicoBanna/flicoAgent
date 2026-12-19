@@ -88,6 +88,9 @@ const alias = {
   ),
 };
 const baseConfig = {
+  define: {
+    'import.meta.env.FRAMEWORK_ONLY': JSON.stringify(path.resolve(__dirname, '../../..') === process.cwd()),
+  },
   plugins: [vue(), elpisTplPlugin()],
   resolve: {
     alias: [

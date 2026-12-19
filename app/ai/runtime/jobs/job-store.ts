@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type Knex from 'knex';
 import type { AgentRunAccess } from '../../contracts';
@@ -101,6 +101,8 @@ export interface JobStore {
   requeueDeadLetter(jobId: string): Promise<BackgroundJobRecord | null>;
   /** 统计仍在排队或执行的任务，供队列容量控制使用。 */
   countActive(): Promise<number>;
+  /** 按运行检查待领取或执行中任务，旧驱动由调度器回退到列表查询。 */
+  hasActiveJob?(runId: string): Promise<boolean>;
   /** 按终态保留期归档记录，并从主队列移除已归档数据。 */
   archiveTerminalJobs?(options?: JobArchiveOptions): Promise<JobArchiveResult>;
 }
@@ -202,7 +204,7 @@ function applyClaimNext(
 ): { claimed: BackgroundJobRecord | null; deadLettered: BackgroundJobRecord[]; changed: boolean } {
   const nowIso = new Date(nowMs).toISOString();
   const leaseExpiresAt = new Date(nowMs + leaseTtlMs).toISOString();
-  const sorted = Object.values(jobsMap).sort(compareJobsByCreatedAt);
+  const sorted = Object.values(jobsMap).filter(job => isActiveJobStatus(job.status)).sort(compareJobsByCreatedAt);
   const deadLettered: BackgroundJobRecord[] = [];
   let claimed: BackgroundJobRecord | null = null;
   let changed = false;
@@ -420,6 +422,10 @@ export class InMemoryJobStore implements JobStore {
     return job ? cloneJob(job) : null;
   }
 
+  async hasActiveJob(runId: string): Promise<boolean> {
+    return Object.values(this.jobs).some(job => job.runId === runId && isActiveJobStatus(job.status));
+  }
+
   /** 按查询条件筛选任务并返回与存储隔离的记录。 */
   async list(query?: JobListQuery): Promise<BackgroundJobRecord[]> {
     return filterAndSliceJobs(Object.values(this.jobs), query);
@@ -472,20 +478,14 @@ export class InMemoryJobStore implements JobStore {
 }
 
 interface FileJobStoreEnvelope {
-  version: 1;
+  version: 2;
   jobs: Record<string, BackgroundJobRecord>;
+  history: Record<string, string>;
 }
 
-/** 以文件锁保护队列快照修改，供共享文件上的实例协调任务领取。 */
+/** 主快照仅保存活动任务和历史分片指针，文件锁保护跨进程的读改写。 */
 export class FileJobStore implements JobStore {
   private readonly lockPath: string;
-  private dirEnsured = false;
-  private cachedFile?: {
-    ino: number;
-    mtimeMs: number;
-    size: number;
-    env: FileJobStoreEnvelope;
-  };
 
   constructor(
     private readonly filePath: string,
@@ -510,7 +510,7 @@ export class FileJobStore implements JobStore {
         }
       }
       env.jobs[job.jobId] = cloneJob(job);
-      await this.writeEnvelope(env);
+      await this.writeEnvelope(env, { replaced: job.jobId });
     }, this.lockOptions);
   }
 
@@ -519,7 +519,7 @@ export class FileJobStore implements JobStore {
     return withFileLock(this.lockPath, async () => {
       const env = await this.readEnvelope();
       const { claimed, deadLettered, changed } = applyClaimNext(env.jobs, workerId, leaseTtlMs, nowMs);
-      if (changed) {
+      if (changed || Object.values(env.jobs).some(job => isTerminalJobStatus(job.status))) {
         await this.writeEnvelope(env);
       }
       return { claimed, deadLettered };
@@ -579,7 +579,7 @@ export class FileJobStore implements JobStore {
   ): Promise<BackgroundJobRecord | null> {
     return withFileLock(this.lockPath, async () => {
       const env = await this.readEnvelope();
-      const job = env.jobs[jobId];
+      const job = env.jobs[jobId] ?? (await this.readShard(env, this.shard(jobId)))[jobId];
       if (!job) return null;
       if (applyFailTransition(job, workerId, error, Date.now(), expectedVersion)) {
         await this.writeEnvelope(env);
@@ -592,7 +592,7 @@ export class FileJobStore implements JobStore {
   async cancel(jobId: string): Promise<BackgroundJobRecord | null> {
     return withFileLock(this.lockPath, async () => {
       const env = await this.readEnvelope();
-      const job = env.jobs[jobId];
+      const job = env.jobs[jobId] ?? (await this.readShard(env, this.shard(jobId)))[jobId];
       if (!job) return null;
       if (job.status === 'queued' || job.status === 'running') {
         const nowIso = new Date().toISOString();
@@ -633,23 +633,37 @@ export class FileJobStore implements JobStore {
   async get(jobId: string): Promise<BackgroundJobRecord | null> {
     const env = await this.readEnvelope();
     const job = env.jobs[jobId];
-    return job ? cloneJob(job) : null;
+    if (job) return cloneJob(job);
+    return withFileLock(this.lockPath, async () => {
+      const current = await this.readEnvelope();
+      return current.jobs[jobId] ?? (await this.readShard(current, this.shard(jobId)))[jobId] ?? null;
+    }, this.lockOptions);
+  }
+
+  async hasActiveJob(runId: string): Promise<boolean> {
+    const { jobs } = await this.readEnvelope();
+    return Object.values(jobs).some(job => job.runId === runId && isActiveJobStatus(job.status));
   }
 
   /** 按查询条件筛选任务并返回与存储隔离的记录。 */
   async list(query?: JobListQuery): Promise<BackgroundJobRecord[]> {
-    const env = await this.readEnvelope();
-    return filterAndSliceJobs(Object.values(env.jobs), query);
+    return withFileLock(this.lockPath, async () => {
+      const env = await this.readEnvelope();
+      const statuses = query?.status ? [query.status].flat() : undefined;
+      if (!statuses?.every(isActiveJobStatus)) await this.loadHistory(env);
+      return filterAndSliceJobs(Object.values(env.jobs), query);
+    }, this.lockOptions);
   }
 
   /** 将指定死信任务重新置为待领取状态。 */
   async requeueDeadLetter(jobId: string): Promise<BackgroundJobRecord | null> {
     return withFileLock(this.lockPath, async () => {
       const env = await this.readEnvelope();
-      const job = env.jobs[jobId];
+      const job = env.jobs[jobId] ?? (await this.readShard(env, this.shard(jobId)))[jobId];
       if (!job || job.status !== 'dead_letter') {
         return null;
       }
+      env.jobs[jobId] = job;
       job.status = 'queued';
       job.attempts = 0;
       job.updatedAt = new Date().toISOString();
@@ -659,7 +673,7 @@ export class FileJobStore implements JobStore {
       delete job.leaseExpiresAt;
       delete job.availableAt;
       bumpVersion(job);
-      await this.writeEnvelope(env);
+      await this.writeEnvelope(env, { replaced: jobId });
       return cloneJob(job);
     }, this.lockOptions);
   }
@@ -675,6 +689,7 @@ export class FileJobStore implements JobStore {
     const { normalCutoffMs, deadLetterCutoffMs } = resolveArchiveCutoffs(options);
     return withFileLock(this.lockPath, async () => {
       const env = await this.readEnvelope();
+      await this.loadHistory(env);
       const archived: BackgroundJobRecord[] = [];
       for (const job of Object.values(env.jobs)) {
         if (isJobArchivable(job, normalCutoffMs, deadLetterCutoffMs)) {
@@ -684,16 +699,16 @@ export class FileJobStore implements JobStore {
       if (archived.length === 0) {
         return { archived: 0, removed: 0, archivedJobIds: [] };
       }
+      await options?.onArchive?.(archived.map(cloneJob));
       if (this.lockOptions.archivePath) {
         await mkdir(dirname(this.lockOptions.archivePath), { recursive: true });
         const lines = archived.map(item => JSON.stringify(item)).join('\n') + '\n';
         await appendFile(this.lockOptions.archivePath, lines, 'utf8');
       }
-      await options?.onArchive?.(archived);
       for (const item of archived) {
         delete env.jobs[item.jobId];
       }
-      await this.writeEnvelope(env);
+      await this.writeEnvelope(env, { archived });
       return {
         archived: archived.length,
         removed: archived.length,
@@ -702,62 +717,81 @@ export class FileJobStore implements JobStore {
     }, this.lockOptions);
   }
 
-  private async readEnvelope(): Promise<FileJobStoreEnvelope> {
-    try {
-      const fileStat = await stat(this.filePath);
-      if (
-        this.cachedFile
-        && this.cachedFile.ino === fileStat.ino
-        && this.cachedFile.mtimeMs === fileStat.mtimeMs
-        && this.cachedFile.size === fileStat.size
-      ) {
-        return this.cachedFile.env;
-      }
-      const raw = await readFile(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<FileJobStoreEnvelope>;
-      if (parsed && typeof parsed === 'object' && parsed.jobs && typeof parsed.jobs === 'object') {
-        const env: FileJobStoreEnvelope = { version: 1, jobs: parsed.jobs };
-        this.cachedFile = {
-          ino: fileStat.ino,
-          mtimeMs: fileStat.mtimeMs,
-          size: fileStat.size,
-          env,
-        };
-        return env;
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error;
-      }
-      this.cachedFile = undefined;
-    }
-    return { version: 1, jobs: {} };
+  private shard(id: string): string {
+    return sha256(id).slice(0, 2);
   }
 
-  private async writeEnvelope(env: FileJobStoreEnvelope): Promise<void> {
-    if (!this.dirEnsured) {
-      await mkdir(dirname(this.filePath), { recursive: true });
-      this.dirEnsured = true;
+  private historyPath(id: string): string {
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('Invalid job history reference');
+    return `${this.filePath}.history.${id}`;
+  }
+
+  private async readShard(env: FileJobStoreEnvelope, key: string): Promise<FileJobStoreEnvelope['jobs']> {
+    const id = env.history[key];
+    return id ? JSON.parse(await readFile(this.historyPath(id), 'utf8')) : {};
+  }
+
+  private async loadHistory(env: FileJobStoreEnvelope): Promise<void> {
+    for (const key of Object.keys(env.history)) Object.assign(env.jobs, await this.readShard(env, key));
+  }
+
+  private async readEnvelope(): Promise<FileJobStoreEnvelope> {
+    try {
+      const parsed = JSON.parse(await readFile(this.filePath, 'utf8'));
+      if (!parsed?.jobs || typeof parsed.jobs !== 'object') throw new Error('Invalid job snapshot');
+      return { version: 2, jobs: parsed.jobs, history: parsed.history ?? {} };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return { version: 2, jobs: {}, history: {} };
     }
+  }
+
+  // Publish immutable shards first. A single rename commits all changes, including
+  // migration of terminal jobs from v1. Only then may obsolete shards be removed.
+  private async writeEnvelope(
+    env: FileJobStoreEnvelope,
+    { replaced, archived }: { replaced?: string; archived?: BackgroundJobRecord[] } = {},
+  ): Promise<void> {
+    await mkdir(dirname(this.filePath), { recursive: true });
+    const retired: string[] = [];
+    const staged: string[] = [];
     const temp = `${this.filePath}.${randomUUID()}.tmp`;
     try {
+      const groups = new Map<string, BackgroundJobRecord[]>();
+      for (const job of Object.values(env.jobs)) {
+        if (isActiveJobStatus(job.status)) continue;
+        const key = this.shard(job.jobId);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key)!.push(job);
+        delete env.jobs[job.jobId];
+      }
+      // Archive calls already hydrated the full history. Other mutations only
+      // need to merge the affected shards, including a replayed dead letter.
+      const dirty = new Set(archived?.map(job => this.shard(job.jobId)));
+      if (replaced !== undefined && env.history[this.shard(replaced)]) dirty.add(this.shard(replaced));
+      for (const key of groups.keys()) {
+        if (!archived || !env.history[key]) dirty.add(key);
+      }
+      for (const key of dirty) {
+        const records: FileJobStoreEnvelope['jobs'] = archived ? {} : await this.readShard(env, key);
+        if (replaced !== undefined) delete records[replaced];
+        for (const job of groups.get(key) ?? []) records[job.jobId] = job;
+        if (env.history[key]) retired.push(this.historyPath(env.history[key]));
+        delete env.history[key];
+        if (!Object.keys(records).length) continue;
+        const id = randomUUID();
+        const path = this.historyPath(id);
+        staged.push(path);
+        await writeFile(path, JSON.stringify(records), 'utf8');
+        env.history[key] = id;
+      }
       await writeFile(temp, JSON.stringify(env), 'utf8');
       await rename(temp, this.filePath);
     } catch (error) {
-      this.cachedFile = undefined;
+      await Promise.all([...staged, temp].map(path => unlink(path).catch(() => undefined)));
       throw error;
     }
-    try {
-      const fileStat = await stat(this.filePath);
-      this.cachedFile = {
-        ino: fileStat.ino,
-        mtimeMs: fileStat.mtimeMs,
-        size: fileStat.size,
-        env,
-      };
-    } catch {
-      this.cachedFile = undefined;
-    }
+    await Promise.all(retired.map(path => unlink(path).catch(() => undefined)));
   }
 }
 
@@ -829,6 +863,10 @@ export class RedisJobStore implements JobStore {
 
   private jobKey(jobId: string): string {
     return `${this.keyPrefix}:job:${jobId}`;
+  }
+
+  private summaryKey(jobId: string): string {
+    return `${this.keyPrefix}:summary:${jobId}`;
   }
 
   private readyIdxKey(): string {
@@ -953,8 +991,16 @@ export class RedisJobStore implements JobStore {
       const leaseScore = parseTimestampMs(job.leaseExpiresAt) ?? (Date.now() + 30_000);
       const completedScore = parseTimestampMs(job.completedAt ?? job.updatedAt) ?? Date.now();
 
+      const summary = JSON.stringify([job.status, job.access?.scope]);
+      const ttl = this.resolveRecordTtlMs(job);
+      if (ttl) await this.client.set(this.summaryKey(job.jobId), summary, 'PX', ttl);
+      else await this.client.set(this.summaryKey(job.jobId), summary);
       await this.client.zadd!(this.allIdxKey(), createdAtMs, job.jobId);
-      await this.client.zadd!(this.runIdxKey(job.runId), createdAtMs, job.jobId);
+      if (isActiveJobStatus(job.status)) {
+        await this.client.zadd!(this.runIdxKey(job.runId), createdAtMs, job.jobId);
+      } else {
+        await this.client.zrem!(this.runIdxKey(job.runId), job.jobId);
+      }
       if (job.status === 'queued') {
         await this.client.zadd!(this.readyIdxKey(), readyScore, job.jobId);
         await this.client.zrem!(this.runningIdxKey(), job.jobId);
@@ -992,6 +1038,7 @@ export class RedisJobStore implements JobStore {
       await this.client.zrem!(this.activeIdxKey(), ...jobIds);
       await this.client.zrem!(this.terminalIdxKey(), ...jobIds);
       await this.client.zrem!(this.allIdxKey(), ...jobIds);
+      await this.client.del(...jobIds.map(id => this.summaryKey(id)));
       if (runIds) {
         for (let i = 0; i < jobIds.length; i++) {
           if (runIds[i]) {
@@ -1158,6 +1205,7 @@ export class RedisJobStore implements JobStore {
       await this.writeJobRecord(job);
       if (this.usesZsetIndexes()) {
         await this.client.zadd!(this.runningIdxKey(), now + leaseTtlMs, job.jobId);
+        if (this.ttlMs) await this.client.pexpire?.(this.runIdxKey(job.runId), this.ttlMs);
       } else {
         await this.updateIndexesForJob(job);
       }
@@ -1247,11 +1295,45 @@ export class RedisJobStore implements JobStore {
     return job ? cloneJob(job) : null;
   }
 
+  async hasActiveJob(runId: string): Promise<boolean> {
+    const ids = this.usesZsetIndexes()
+      ? await this.client.zrange!(this.runIdxKey(runId), 0, -1)
+      : Object.values(await this.readCompactIndex())
+        .filter(entry => entry.runId === runId && isActiveJobStatus(entry.status))
+        .map(entry => entry.jobId);
+    return (await this.readJobsByIds(ids)).some(job => job.runId === runId && isActiveJobStatus(job.status));
+  }
+
   /** 按查询条件筛选任务并返回与存储隔离的记录。 */
   async list(query?: JobListQuery): Promise<BackgroundJobRecord[]> {
     let jobIds: string[];
     if (this.usesZsetIndexes()) {
-      jobIds = await this.client.zrevrange!(this.allIdxKey(), 0, -1);
+      const statuses = query?.status ? [query.status].flat() : undefined;
+      const key = statuses?.every(isActiveJobStatus) ? this.activeIdxKey() : this.allIdxKey();
+      const offset = Math.max(0, Math.floor(query?.offset || 0));
+      const limit = query?.limit && query.limit > 0 ? Math.floor(query.limit) : Infinity;
+      const batch = Math.min(128, Math.max(1, offset + limit));
+      const matches: BackgroundJobRecord[] = [];
+      for (let start = 0; matches.length < offset + limit; start += batch) {
+        const ids = await this.client.zrevrange!(key, start, start + batch - 1);
+        let candidates = ids;
+        if (ids.length && this.client.mget && (statuses || query?.scope !== undefined)) {
+          const summaries = await this.client.mget(...ids.map(id => this.summaryKey(id)));
+          candidates = ids.filter((_, i) => {
+            const raw = summaries[i];
+            if (!raw) return true; // Older queues only have the full record.
+            const [status, scope] = JSON.parse(raw);
+            return (!statuses || statuses.includes(status)) && (query?.scope === undefined || scope === query.scope);
+          });
+        }
+        for (const job of await this.readJobsByIds(candidates)) {
+          if (statuses && !statuses.includes(job.status)) continue;
+          if (query?.scope !== undefined && query.scope !== job.access?.scope) continue;
+          matches.push(job);
+        }
+        if (ids.length < batch) break;
+      }
+      return matches.slice(offset, offset + limit);
     } else {
       const index = await this.readCompactIndex();
       const allowedStatuses = query?.status
@@ -1266,7 +1348,13 @@ export class RedisJobStore implements JobStore {
         .sort((a, b) => b.createdAtMs - a.createdAtMs || b.jobId.localeCompare(a.jobId))
         .map(entry => entry.jobId);
     }
-    const jobs = await this.readJobsByIds(jobIds);
+    const offset = Math.max(0, Math.floor(query?.offset || 0));
+    const limit = query?.limit && query.limit > 0 ? Math.floor(query.limit) : Infinity;
+    const jobs: BackgroundJobRecord[] = [];
+    const batch = Math.min(128, Math.max(1, offset + limit));
+    for (let start = 0; start < jobIds.length && jobs.length < offset + limit; start += batch) {
+      jobs.push(...await this.readJobsByIds(jobIds.slice(start, start + batch)));
+    }
     return filterAndSliceJobs(jobs, query);
   }
 
@@ -1664,6 +1752,14 @@ export class MysqlJobStore implements JobStore {
     return row ? (JSON.parse(row.payload) as BackgroundJobRecord) : null;
   }
 
+  async hasActiveJob(runId: string): Promise<boolean> {
+    await this.ensureTable();
+    const row = await this.database<JobRow>(JOBS_TABLE)
+      .where({ namespace_key: this.namespaceKey, run_id: runId })
+      .whereIn('status', ['queued', 'running']).first('job_id');
+    return Boolean(row);
+  }
+
   /** 按查询条件筛选任务并返回与存储隔离的记录。 */
   async list(query?: JobListQuery): Promise<BackgroundJobRecord[]> {
     await this.ensureTable();
@@ -1672,8 +1768,14 @@ export class MysqlJobStore implements JobStore {
       const statuses = Array.isArray(query.status) ? query.status : [query.status];
       builder.whereIn('status', statuses);
     }
-    const rows = await builder.orderBy('created_at', 'desc').select('payload');
-    return filterAndSliceJobs(rows.map(r => JSON.parse(r.payload) as BackgroundJobRecord), query);
+    if (query?.scope !== undefined) {
+      builder.whereRaw("BINARY JSON_UNQUOTE(JSON_EXTRACT(payload, '$.access.scope')) = BINARY ?", [query.scope]);
+    }
+    builder.orderBy('created_at', 'desc').orderBy('job_id', 'desc');
+    if (query?.limit && query.limit > 0) builder.limit(Math.floor(query.limit));
+    if (query?.offset && query.offset > 0) builder.offset(Math.floor(query.offset));
+    const rows = await builder.select('payload');
+    return rows.map(r => JSON.parse(r.payload) as BackgroundJobRecord);
   }
 
   /** 将指定死信任务重新置为待领取状态。 */
@@ -1872,6 +1974,8 @@ export class MysqlJobStore implements JobStore {
         KEY idx_ready (namespace_key, status, available_at_ms, created_at),
         KEY idx_lease (namespace_key, status, lease_expires_at_ms),
         KEY idx_run (namespace_key, run_id, status),
+        KEY idx_page (namespace_key, created_at, job_id),
+        KEY idx_status_page (namespace_key, status, created_at, job_id),
         KEY idx_terminal (namespace_key, status, completed_at_ms)
       )
     `);

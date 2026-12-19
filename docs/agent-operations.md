@@ -597,7 +597,7 @@ serverStart({ name: 'my-app' });
 - **持久化驱动**：通过 `ai.access.store` 支持 `file`（默认 `data/access-policies.json`）、`memory`、`mysql`（表 `flico_ai_access_policies`，见 [ai-store-mysql.sql](ai-store-mysql.sql)）、`redis` 与 `use` 自定义存储。
 - **管理门禁**：管理接口（`/api/ai/access/overview`、`scopes`、`keys`、`bindings`、`preview`）要求调用方具备 `admin: true`；仅当未配置任何静态鉴权源且动态存储尚无管理员凭据（且 `ai.access.management.allowLocalAdmin !== false`）时，允许本地开发引导访问。
 
-## RAG 多格式解析、增量入库与智能打标（E11）
+## RAG 多格式解析、增量入库与智能打标
 
 ```js
 module.exports = {
@@ -635,3 +635,29 @@ module.exports = {
 - **多格式文档解析**：内置零外部依赖解析器，自动识别并解析 `.pdf`（支持 FlateDecode 压缩流、ToUnicode CMap 与 `/Info` 元数据）、`.docx`（标题/段落/表格转 Markdown + `core.xml`）、`.xlsx`（多 Sheet 转 Markdown 表格 + `sharedStrings`）、`.csv`/`.tsv`、`.html`/`.htm` 以及 `.md`/`.txt`/`.json`。
 - **单文档增量入库与异步重建**：调用 `POST /api/ai/rag/documents` 可通过 `content`（纯文本）或 `contentBase64`（二进制上传）原子替换单篇文档切片，不干扰其他文档；调用 `POST /api/ai/rag/rebuild/async` 返回 `202` 与 `jobId`，可通过 `GET /api/ai/rag/rebuild/jobs/:jobId` 轮询阶段（`scanning` / `indexing` / `wiki` / `syncing` / `completed`）与百分比进度。
 - **在线打标（API / UI）**：通过 `PATCH /api/ai/rag/documents/tags` 与 `PATCH /api/ai/rag/chunks/tags` 可原地修改标签（不重算向量、不改变 `chunkId` 和引用哈希，立即生效于 `RagFilter.tags` 检索过滤）；通过 `POST /api/ai/rag/tags/auto` 支持对已有文档/切片在线执行规则打标或 LLM 自动打标，支持临时传入 `rules`/`taxonomy` 并通过 `dryRun: true` 先预览后落库。
+
+## 1.1.0 存储升级
+
+**文件队列升级前请停止共享该队列的所有进程，并备份队列目录。** 新版在写入或领取时自动拆分旧快照。主文件保存活动任务和分片引用，同目录的 `jobs.json.history.<UUID>` 保存尚未归档的终态任务。自定义文件名时，分片前缀随主文件名变化。备份、复制和恢复时要包含全部分片。旧版写入会丢失分片引用，请统一升级。回退时恢复升级前的备份。
+
+分片与归档相互独立。示例配置每天保留最近 24 小时的常规终态任务和 7 天的死信，每分钟检查一次。文件驱动会把过期任务追加到指定的 JSONL，再移出队列。未配置归档路径或回调时，启用清理会直接移除到期记录。
+
+```js
+const ai = {
+  store: { jobs: { driver: 'file', archivePath: 'data/archive/jobs.jsonl' } },
+  runtime: { jobs: {
+    terminalRetentionMs: 86400000,
+    deadLetterRetentionMs: 604800000,
+    archiveIntervalMs: 60000,
+  } },
+};
+```
+
+文件 Trace 列表首次查询会在进程内按租户建立摘要索引。目录变化时重新检查文件元数据，只解析变化的记录。通过存储 API 写入，避免原地编辑 JSON 导致目录时间戳不变。Redis 旧记录没有摘要时仍可回读正文。
+
+MySQL 新表自动包含分页索引。已有表可先运行 `SHOW INDEX FROM flico_ai_jobs`，确认没有等价索引后在维护窗口执行缺少的语句。租户条件仍需解析 JSON，建议结合实际数据用 `EXPLAIN` 检查查询计划。
+
+```sql
+CREATE INDEX idx_page ON flico_ai_jobs (namespace_key, created_at, job_id);
+CREATE INDEX idx_status_page ON flico_ai_jobs (namespace_key, status, created_at, job_id);
+```

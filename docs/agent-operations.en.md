@@ -366,3 +366,18 @@ An **Auth Settings** drawer in the studio header lets operators switch between t
 - **Mode B (Business Account / Role / Department)**: Supports lightweight `ai.access.resolveIdentity(request)` returning `{ userId, roles, department, scope, admin }`, as well as enriching existing `ai.access.authorize(request)` responses that include `userId` / `roles` / `department`. Merges dynamic bindings in `department → role → user` precedence and enforces dual-layer `user:<id>` + `scope:<scope>` quotas when both are configured.
 - **Storage Drivers**: Configurable via `ai.access.store` supporting `file` (default `data/access-policies.json`), `memory`, `mysql` (`flico_ai_access_policies` in [ai-store-mysql.sql](ai-store-mysql.sql)), `redis`, and custom `use` factories.
 - **Admin Gate**: Management endpoints require `admin: true` on the authenticated caller; local zero-config bootstrap bypass applies only when no static auth source and no dynamic admin credentials exist (and `ai.access.management.allowLocalAdmin !== false`).
+
+## Upgrading storage to 1.1.0
+
+Stop all workers sharing a file queue and back up its directory before upgrading. The first write or claim that processes legacy terminal records splits the snapshot. Keep the main file and its sibling `<queue-file>.history.<UUID>` files together. Older writers discard shard references. Upgrade all workers together and restore the backup for rollback.
+
+History shards retain terminal jobs until cleanup. For example, set `ai.runtime.jobs.terminalRetentionMs` to 86400000, `deadLetterRetentionMs` to 604800000 and `archiveIntervalMs` to 60000 to check every minute and retain ordinary terminal jobs for one day and dead letters for seven days. Set `ai.store.jobs.archivePath` for JSONL export before removal. Without a destination or callback, file cleanup removes expired records directly.
+
+File Trace builds a per-process scope index on first use. Use the store API for writes. In-place edits can bypass directory timestamp detection. Redis reads older records directly when summaries are missing.
+
+New MySQL tables include pagination indexes. Check `SHOW INDEX FROM flico_ai_jobs` before adding missing indexes during a maintenance window. Scope filtering still reads JSON. Check plans with `EXPLAIN` on representative data.
+
+```sql
+CREATE INDEX idx_page ON flico_ai_jobs (namespace_key, created_at, job_id);
+CREATE INDEX idx_status_page ON flico_ai_jobs (namespace_key, status, created_at, job_id);
+```

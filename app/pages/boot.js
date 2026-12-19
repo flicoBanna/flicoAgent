@@ -12,7 +12,16 @@
 import { createApp } from "vue";
   
 // 引入UI
-import ElementPlus from 'element-plus';
+import ElementPlus, {
+  ElAlert, ElAside, ElButton, ElCard, ElCheckbox, ElCol,
+  ElCollapse, ElCollapseItem, ElConfigProvider, ElContainer, ElDatePicker, ElDescriptions,
+  ElDescriptionsItem, ElDialog, ElDrawer, ElDropdown, ElDropdownItem, ElDropdownMenu,
+  ElEmpty, ElForm, ElFormItem, ElHeader, ElIcon, ElInput,
+  ElInputNumber, ElLoading, ElMain, ElMenu, ElMenuItem, ElOption,
+  ElPagination, ElProgress, ElRadio, ElRadioButton, ElRadioGroup, ElRow,
+  ElSelect, ElSkeleton, ElSubMenu, ElSwitch, ElTabPane, ElTable,
+  ElTableColumn, ElTabs, ElTag, ElTree,
+} from 'element-plus';
 import 'element-plus/dist/index.css';
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import '$elpisAssets/cusiom.css'
@@ -32,7 +41,19 @@ import { createRouter, createWebHistory } from 'vue-router'
 export default (pageComponent, { routes, libs } = {}) => {
   const app = createApp(pageComponent)
   // 应用UI
-  app.use(ElementPlus);
+  const components = [
+    ElAlert, ElAside, ElButton, ElCard, ElCheckbox, ElCol,
+    ElCollapse, ElCollapseItem, ElConfigProvider, ElContainer, ElDatePicker, ElDescriptions,
+    ElDescriptionsItem, ElDialog, ElDrawer, ElDropdown, ElDropdownItem, ElDropdownMenu,
+    ElEmpty, ElForm, ElFormItem, ElHeader, ElIcon, ElInput,
+    ElInputNumber, ElLoading, ElMain, ElMenu, ElMenuItem, ElOption,
+    ElPagination, ElProgress, ElRadio, ElRadioButton, ElRadioGroup, ElRow,
+    ElSelect, ElSkeleton, ElSubMenu, ElSwitch, ElTabPane, ElTable,
+    ElTableColumn, ElTabs, ElTag, ElTree,
+  ]
+  // External business pages may rely on any globally registered Element Plus component.
+  if (import.meta.env.FRAMEWORK_ONLY) components.forEach(component => app.use(component))
+  else app.use(ElementPlus)
   // 引入pinia
   app.use(pinia)
 

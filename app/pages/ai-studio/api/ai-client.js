@@ -261,6 +261,13 @@ export async function aiStream({ method = 'POST', path, query, body, auth, signa
 }
 
 export const aiApi = {
+  async workflow(route, body, auth) {
+    const response = await aiRequest({
+      method: body === undefined ? 'GET' : 'POST',
+      path: '/api/ai/workflows' + route, body, auth,
+    });
+    return response.data;
+  },
   getConfig(auth) {
     return aiRequest({ method: 'GET', path: '/api/ai/agent/config', auth });
   },

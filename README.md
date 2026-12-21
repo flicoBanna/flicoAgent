@@ -303,8 +303,8 @@ export default {
 
 ### 内置前端 Agent Studio 工作台（`/view/ai-studio`）
 
-- 复用现有 Vue 3 + Vite 8 + Element Plus + Pinia + ECharts 技术栈（零新增依赖），执行 `frontendBuild('production')`（或 `frontendBuild('local')`）后即可访问 `/view/ai-studio`。
-- 提供六大开箱即用模块：**Playground**（线程管理、SSE 流式对话、多模态图片/文档附件上传、步骤时间线、防 XSS `[cite:...]` 引用溯源、内联审批与跨会话用户长期记忆 User Profile 抽屉）、**Runs / Graph / Approval**（待审批队列、运行历史、ECharts 状态图拓扑与委派调用树）、**RAG / Wiki**（带 Metadata ACL 的检索调试、索引重建与 LLM Wiki 浏览）、**Analytics**（Token/耗时/状态分布图表、配额进度条、E13 OpenTelemetry GenAI Spans/分位延迟/Prometheus 指标与脱敏运行时配置）、**Triggers**（E14 Cron 定时任务、Webhook HMAC 回调管理与执行审计）以及 **Access**（双模式多用户与多租户配置台：模式 A API Key 管理/轮换 + 模式 B 业务账号/角色/部门绑定 + 租户配额策略 + 权限模拟器）。详见 [内置前端 Agent Studio 工作台](docs/agent-operations.md#内置前端-agent-studio-工作台viewai-studio)。
+- 复用现有 Vue 3 + Vite 8 + Element Plus + Pinia + ECharts + Vue Flow 技术栈，执行 `frontendBuild('production')`（或 `frontendBuild('local')`）后即可访问 `/view/ai-studio`。
+- 提供七个模块，包含 [可视化工作流](docs/visual-workflows.md)（拖拽编排、断点调试、版本发布与回滚）、**Playground**（线程管理、SSE 流式对话、多模态图片/文档附件上传、步骤时间线、防 XSS `[cite:...]` 引用溯源、内联审批与跨会话用户长期记忆 User Profile 抽屉）、**Runs / Graph / Approval**（待审批队列、运行历史、ECharts 状态图拓扑与委派调用树）、**RAG / Wiki**（带 Metadata ACL 的检索调试、索引重建与 LLM Wiki 浏览）、**Analytics**（Token/耗时/状态分布图表、配额进度条、E13 OpenTelemetry GenAI Spans/分位延迟/Prometheus 指标与脱敏运行时配置）、**Triggers**（E14 Cron 定时任务、Webhook HMAC 回调管理与执行审计）以及 **Access**（双模式多用户与多租户配置台：模式 A API Key 管理/轮换 + 模式 B 业务账号/角色/部门绑定 + 租户配额策略 + 权限模拟器）。详见 [内置前端 Agent Studio 工作台](docs/agent-operations.md#内置前端-agent-studio-工作台viewai-studio)。
 
 ### 多租户与多用户注册（双模式）
 

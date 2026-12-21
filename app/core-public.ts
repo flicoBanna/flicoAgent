@@ -1,4 +1,7 @@
 export type * from './ai/contracts';
+export type {
+  WorkflowDefinition, WorkflowDocument, WorkflowNode, WorkflowEdge, WorkflowRun, WorkflowStep, WorkflowPause,
+} from './ai/workflow/workflow.types';
 export type { AgentDefinition, AgentLoopMode } from './ai/agent/agent.interface';
 export type { SkillDefinition, SkillContext } from './ai/skill/skill.interface';
 export type { ExecutionContext } from './ai/tool/execution-context';

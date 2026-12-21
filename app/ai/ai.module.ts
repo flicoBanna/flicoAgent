@@ -19,6 +19,9 @@ import { StoreModule } from './store/store.module';
 import { ToolModule } from './tool/tool.module';
 import { TriggerController } from './trigger/trigger.controller';
 import { TriggerModule } from './trigger/trigger.module';
+import { WorkflowCapabilities } from './workflow/capabilities.service';
+import { WorkflowController } from './workflow/workflow.controller';
+import { WorkflowService } from './workflow/workflow.service';
 
 /**
  * AI 核心聚合模块 (AiModule)
@@ -47,7 +50,9 @@ import { TriggerModule } from './trigger/trigger.module';
     LongTermMemoryController,
     ObservabilityController,
     TriggerController,
+    WorkflowController,
   ],
+  providers: [WorkflowCapabilities, WorkflowService],
   exports: [AccessModule, QuotaModule, ObservabilityModule, TriggerModule, MemoryModule],
 })
 export class AiModule {}

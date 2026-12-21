@@ -438,6 +438,7 @@ describe('P0 生产底座加固（E01–E03）', () => {
       require('../../dist/ai/mcp/mcp.controller').McpController,
       require('../../dist/ai/observability/observability.controller').ObservabilityController,
       require('../../dist/ai/trigger/trigger.controller').TriggerController,
+      require('../../dist/ai/workflow/workflow.controller').WorkflowController,
       require('../../dist/ai/memory/long-term-memory.controller').LongTermMemoryController,
     ];
     const spec = JSON.parse(fs.readFileSync(path.join(__dirname, '../../docs/openapi.json'), 'utf8'));

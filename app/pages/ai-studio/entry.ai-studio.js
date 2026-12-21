@@ -12,6 +12,16 @@ const routes = [
     component: () => import('./views/playground-view.vue'),
   },
   {
+    path: '/view/ai-studio/workflows',
+    name: 'ai-studio-workflows',
+    component: () => import('./views/workflow-list-view.vue'),
+  },
+  {
+    path: '/view/ai-studio/workflows/:id',
+    name: 'ai-studio-workflow-editor',
+    component: () => import('./views/workflows-view.vue'),
+  },
+  {
     path: '/view/ai-studio/runs',
     name: 'ai-studio-runs',
     component: () => import('./views/runs-view.vue'),

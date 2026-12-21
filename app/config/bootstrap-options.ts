@@ -439,6 +439,7 @@ export interface AiOptions {
   access?: AgentAccessOptions;
   observability?: ObservabilityOptions;
   triggers?: TriggersOptions;
+  workflows?: { path?: string; tools?: string[] };
   agentConfig?: AgentConfigOptions;
 }
 

@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { ref, watch } from 'vue';
 import {
   aiApi,
   clearStudioAuth,
@@ -9,6 +9,10 @@ import {
 
 export const useAiStudioStore = defineStore('aiStudio', () => {
   const auth = ref(loadStudioAuth());
+  const workflowFilters = ref({ query: '', status: 'all', page: 1 });
+  watch(auth, () => {
+    workflowFilters.value = { query: '', status: 'all', page: 1 };
+  });
   const config = ref(null);
   const agents = ref([]);
   const tools = ref([]);
@@ -109,6 +113,7 @@ export const useAiStudioStore = defineStore('aiStudio', () => {
 
   return {
     auth,
+    workflowFilters,
     config,
     agents,
     tools,

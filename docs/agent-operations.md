@@ -558,7 +558,7 @@ module.exports = {
 
 ## 内置前端 Agent Studio 工作台（`/view/ai-studio`）
 
-框架内置开箱即用的深色主题 Agent Studio 前端工作台（位于 `app/pages/ai-studio/`，复用 Vue 3 + Vite 8 + Element Plus + Pinia + Vue Router + `markdown-it` + ECharts，无新增前端依赖）。
+框架内置开箱即用的深色主题 Agent Studio 前端工作台（位于 `app/pages/ai-studio/`，复用 Vue 3 + Vite 8 + Element Plus + Pinia + Vue Router + `markdown-it` + ECharts + Vue Flow）。
 
 ### 构建与访问
 
@@ -573,7 +573,7 @@ await frontendBuild('production');
 serverStart({ name: 'my-app' });
 ```
 
-开发联调模式可执行 `frontendBuild('local')`。构建完成后直接访问 `/view/ai-studio`（子路由：`/view/ai-studio/playground`、`/view/ai-studio/runs`、`/view/ai-studio/rag`、`/view/ai-studio/analytics`、`/view/ai-studio/access`）。
+开发联调模式可执行 `frontendBuild('local')`。构建完成后直接访问 `/view/ai-studio`（子路由：`/view/ai-studio/playground`、`/view/ai-studio/workflows`、`/view/ai-studio/runs`、`/view/ai-studio/rag`、`/view/ai-studio/analytics`、`/view/ai-studio/access`）。
 
 ### 双模鉴权设置
 
@@ -582,13 +582,14 @@ serverStart({ name: 'my-app' });
 - **浏览器 Session 模式（默认）**：自动附加 `s_t` / `s_sign` 并携带同源 Cookie，走业务方 `ai.access.authorize(request)`。
 - **Service Key HMAC 模式**：填写 `x-agent-key-id` 与 `secret` 后，使用浏览器 WebCrypto `HMAC-SHA256` 实时生成与 `ApiSignGuard` 一致的签名与随机 `x-agent-nonce`（便于运维/测试人员直接调试受限作用域、审批或知识库管理接口）。
 
-### 四大核心模块
+### 工作台模块
 
 1. **Playground（对话与调试）**：按 Agent 筛选的持久化线程列表（新建、重命名、清空历史、删除）、SSE 实时流式问答（支持中断与 `delta_reset`）、可折叠步骤时间线、安全 Markdown（严格关闭 `html: false` 防 XSS）内联 `[cite:...]` 引用溯源抽屉，以及运行进入 `waiting_approval` 时的内联批准/拒绝交互。
 2. **Runs / Graph / Approval（运行轨迹与审批中心）**：置顶待审批队列（一键批准/拒绝高风险能力调用）、分页运行历史表（按状态筛选、支持取消活跃运行）、LangGraph 状态图拓扑（ECharts 可视化 `react` / `plan-and-execute` / `reflection` 并高亮当前运行路径）、多 Agent 委派调用树（点击任意子运行节点跳转详情）。
 3. **RAG / Wiki（知识库管理、增量入库与在线打标）**：支持带 Metadata ACL 过滤（`scope` / `department` / `tags` / `docIdPrefix` / `effectiveAt`）的检索召回调试、PDF/DOCX/XLSX/CSV/HTML/MD 多格式单文档上传与增量入库、异步重建实时进度条、文档与切片级在线打标抽屉（人工增删 + 规则/LLM 试跑 Dry Run 与应用）、全库标签总览与打标规则视图，以及带站内跳转与原文切片定位的 LLM Wiki 浏览器。
 4. **Analytics（运营监控、配额与脱敏配置）**：ECharts 展示近期运行的 Input/Output Token 趋势、模型耗时趋势与状态分布，呈现 `GET /api/ai/quota` 实时日配额进度条，并展示 `GET /api/ai/agent/config` 脱敏运行时配置总览。
 5. **Access（双模式多用户与多租户配置管理台，`/view/ai-studio/access`）**：支持在线配置 **模式 A（API Key / 租户级）**、**模式 B（业务账号 / 角色 / 部门绑定）**、**租户（Scope）配额与强制 RAG ACL 策略** 以及 **权限与配额模拟器**，修改后实时生效无需重启。
+6. [可视化工作流](visual-workflows.md) 支持将 Agent、模型、工具、知识库和审批节点编排为 LangGraph 工作流。列表支持按名称、ID 和发布状态筛选，点击名称可编辑草稿。可复制工作流、导入导出 JSON、单节点调试、设置断点、发布和回滚。
 
 ### 双模式多用户与多租户动态配置（`/api/ai/access/*`）
 

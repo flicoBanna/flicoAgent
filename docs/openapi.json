@@ -18,6 +18,611 @@
     }
   ],
   "paths": {
+    "/api/ai/workflows": {
+      "get": {
+        "summary": "列出租户工作流",
+        "responses": {
+          "200": {
+            "description": "按最近修改时间降序排列的工作流摘要，旧数据可能没有更新时间。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                          },
+                          "name": { "type": "string" },
+                          "updatedAt": { "type": "string", "format": "date-time" },
+                          "nodeCount": { "type": "integer", "minimum": 0 },
+                          "hasChanges": { "type": "boolean", "description": "已有生效版本且草稿与该版本不同" },
+                          "revision": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "published": {
+                            "type": "integer",
+                            "minimum": 1
+                          }
+                        },
+                        "required": [ "id", "name", "revision", "nodeCount", "hasChanges" ]
+                      }
+                    }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" }
+        }
+      }
+    },
+    "/api/ai/workflows/import": {
+      "post": {
+        "summary": "检查导入文件结构，不保存",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "definition": { "$ref": "#/components/schemas/WorkflowDefinition" }
+                },
+                "required": [ "definition" ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" }
+        }
+      }
+    },
+    "/api/ai/workflows/paused": {
+      "get": {
+        "summary": "查询本人暂停的运行和待审批事项",
+        "responses": {
+          "200": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                          },
+                          "name": { "type": "string" },
+                          "mine": { "type": "boolean" },
+                          "pause": { "$ref": "#/components/schemas/WorkflowPause" }
+                        },
+                        "required": [ "id", "mine", "pause" ]
+                      }
+                    }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" }
+        }
+      }
+    },
+    "/api/ai/workflows/runs/{id}": {
+      "get": {
+        "summary": "读取本人工作流运行",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/WorkflowRun" }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" }
+        }
+      }
+    },
+    "/api/ai/workflows/runs/{id}/resume": {
+      "post": {
+        "summary": "继续执行或决定审批",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "pauseId": { "type": "string" },
+                  "approved": { "type": "boolean" }
+                },
+                "required": [ "pauseId" ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": {
+                      "anyOf": [
+                        { "$ref": "#/components/schemas/WorkflowRun" },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "status": {
+                              "enum": [ "approved", "rejected" ]
+                            }
+                          },
+                          "required": [ "status" ]
+                        }
+                      ]
+                    }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" },
+          "409": { "description": "草稿已变更或暂停已处理。" }
+        }
+      }
+    },
+    "/api/ai/workflows/{id}": {
+      "get": {
+        "summary": "读取草稿和版本历史",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/WorkflowDocument" }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" }
+        }
+      }
+    },
+    "/api/ai/workflows/{id}/draft": {
+      "post": {
+        "summary": "保存草稿，首次 revision 为 0",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "definition": { "$ref": "#/components/schemas/WorkflowDefinition" }
+                },
+                "required": [ "revision", "definition" ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/WorkflowDocument" }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" },
+          "409": { "description": "草稿已变更或暂停已处理。" }
+        }
+      }
+    },
+    "/api/ai/workflows/{id}/validate": {
+      "post": {
+        "summary": "校验拓扑及资源权限",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "definition": { "$ref": "#/components/schemas/WorkflowDefinition" }
+                },
+                "required": [ "definition" ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                        }
+                      },
+                      "required": [ "id" ]
+                    }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" }
+        }
+      }
+    },
+    "/api/ai/workflows/{id}/publish": {
+      "post": {
+        "summary": "发布已保存的草稿",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [ "revision" ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/WorkflowDocument" }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" },
+          "409": { "description": "草稿已变更或暂停已处理。" }
+        }
+      }
+    },
+    "/api/ai/workflows/{id}/rollback": {
+      "post": {
+        "summary": "切换当前发布版本并保留草稿",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": [ "revision", "version" ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/WorkflowDocument" }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" },
+          "409": { "description": "草稿已变更或暂停已处理。" }
+        }
+      }
+    },
+    "/api/ai/workflows/{id}/debug": {
+      "post": {
+        "summary": "运行草稿或单个节点",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "definition": { "$ref": "#/components/schemas/WorkflowDefinition" },
+                  "input": {},
+                  "single": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                  },
+                  "vars": { "type": "object" }
+                },
+                "required": [ "definition" ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/WorkflowRun" }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" }
+        }
+      }
+    },
+    "/api/ai/workflows/{id}/run": {
+      "post": {
+        "summary": "运行当前发布版本",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "input": {}
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功。运行结果需检查 data.status。",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "const": true },
+                    "data": { "$ref": "#/components/schemas/WorkflowRun" }
+                  },
+                  "required": [ "success" ]
+                }
+              }
+            }
+          },
+          "400": { "description": "工作流定义或参数无效。" },
+          "401": { "description": "鉴权失败。" },
+          "403": { "description": "没有操作权限。" },
+          "404": { "description": "记录不存在或不可见。" }
+        }
+      }
+    },
     "/api/ai/quota": {
       "get": {
         "summary": "查询当前调用方的限流配置与当日配额用量",
@@ -2627,6 +3232,222 @@
       }
     },
     "schemas": {
+      "WorkflowDefinition": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                },
+                "type": {
+                  "enum": [
+                    "start",
+                    "agent",
+                    "model",
+                    "tool",
+                    "knowledge",
+                    "approval",
+                    "map",
+                    "condition",
+                    "loop",
+                    "parallel",
+                    "end"
+                  ]
+                },
+                "label": { "type": "string" },
+                "position": {
+                  "type": "object",
+                  "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
+                  },
+                  "required": [ "x", "y" ]
+                },
+                "input": {
+                  "description": "JSON 模板。完整的 {{input}} 或 {{vars.name}} 保留原值类型。"
+                },
+                "output": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                },
+                "resource": { "type": "string" },
+                "breakpoint": { "type": "boolean" },
+                "topK": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100
+                },
+                "operator": {
+                  "enum": [
+                    "eq",
+                    "neq",
+                    "contains",
+                    "gt",
+                    "gte",
+                    "lt",
+                    "lte",
+                    "truthy"
+                  ]
+                },
+                "compare": {},
+                "iterations": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 20
+                },
+                "join": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                }
+              },
+              "required": [ "id", "type", "position" ],
+              "additionalProperties": false
+            },
+            "maxItems": 64
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                },
+                "target": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                },
+                "port": {
+                  "enum": [ "true", "false", "body", "done" ]
+                }
+              },
+              "required": [ "source", "target" ],
+              "additionalProperties": false
+            },
+            "maxItems": 128
+          }
+        },
+        "required": [ "name", "nodes", "edges" ],
+        "additionalProperties": false
+      },
+      "WorkflowDocument": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "draft": { "$ref": "#/components/schemas/WorkflowDefinition" },
+          "published": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "version": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "createdAt": { "type": "string" },
+                "definition": { "$ref": "#/components/schemas/WorkflowDefinition" }
+              },
+              "required": [ "version", "createdAt", "definition" ]
+            }
+          }
+        },
+        "required": [ "id", "revision", "draft", "versions" ]
+      },
+      "WorkflowPause": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "nodeId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+          },
+          "kind": {
+            "enum": [ "breakpoint", "approval", "approved", "agent" ]
+          },
+          "input": {},
+          "childRunId": { "type": "string" }
+        },
+        "required": [ "id", "nodeId", "kind", "input" ]
+      },
+      "WorkflowRun": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+          },
+          "workflowId": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+          },
+          "definition": { "$ref": "#/components/schemas/WorkflowDefinition" },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "debug": { "type": "boolean" },
+          "single": {
+            "type": "string",
+            "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+          },
+          "createdAt": { "type": "string" },
+          "status": {
+            "enum": [ "running", "succeeded", "failed", "paused", "rejected" ]
+          },
+          "input": {},
+          "output": {},
+          "vars": { "type": "object" },
+          "error": { "type": "string" },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "nodeId": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z][\\w-]{0,63}$"
+                },
+                "input": {},
+                "output": {},
+                "durationMs": { "type": "integer" },
+                "error": { "type": "string" },
+                "childRunId": { "type": "string" },
+                "port": { "type": "string" }
+              },
+              "required": [ "nodeId", "durationMs" ]
+            }
+          },
+          "decisions": {
+            "type": "array",
+            "items": { "type": "object" }
+          },
+          "pause": { "$ref": "#/components/schemas/WorkflowPause" }
+        },
+        "required": [ "id", "workflowId", "status", "steps" ]
+      },
       "Citation": {
         "type": "object",
         "properties": {

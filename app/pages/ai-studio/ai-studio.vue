@@ -1,6 +1,7 @@
 <template>
   <el-config-provider :locale="zhCn">
-    <div class="studio-shell">
+    <div class="studio-shell" :class="{ 'workflow-mode': activeMenu === '/view/ai-studio/workflows', 'nav-open': navOpen }">
+      <button v-if="navOpen" class="nav-cover" aria-label="关闭导航" @click="navOpen = false" />
       <aside class="studio-sidebar" aria-label="AI Studio 导航">
         <div class="brand">
           <div class="brand-badge">AI</div>
@@ -19,6 +20,9 @@
         >
           <el-menu-item index="/view/ai-studio/playground">
             <span>对话与调试台</span>
+          </el-menu-item>
+          <el-menu-item index="/view/ai-studio/workflows">
+            <span>可视化工作流</span>
           </el-menu-item>
           <el-menu-item index="/view/ai-studio/runs">
             <span>运行追踪与审批</span>
@@ -51,6 +55,7 @@
       <div class="studio-main">
         <header class="studio-header">
           <div class="header-left">
+            <button class="nav-toggle" aria-label="展开导航" @click="navOpen = true">☰</button>
             <h1 class="page-title">{{ currentTitle }}</h1>
             <el-tag v-if="studioStore.agents.length" size="small" type="info">
               {{ studioStore.agents.length }} Agents
@@ -89,7 +94,7 @@
         </header>
 
         <main class="studio-content">
-          <router-view />
+          <router-view :key="editingWorkflow ? route.fullPath : undefined" />
         </main>
       </div>
 
@@ -147,6 +152,7 @@ const route = useRoute();
 const router = useRouter();
 const studioStore = useAiStudioStore();
 
+const navOpen = ref(false);
 const authDrawerVisible = ref(false);
 const authDraft = reactive({
   mode: 'session',
@@ -156,6 +162,7 @@ const authDraft = reactive({
 
 const titleMap = {
   '/view/ai-studio/playground': 'Agent 对话与调试台',
+  '/view/ai-studio/workflows': 'Agent 可视化工作流',
   '/view/ai-studio/runs': '运行追踪、执行图与审批中心',
   '/view/ai-studio/rag': '知识库与 LLM Wiki 管理台',
   '/view/ai-studio/analytics': '运营大盘与运行时配置',
@@ -163,16 +170,19 @@ const titleMap = {
   '/view/ai-studio/access': '多用户与多租户配置管理台',
 };
 
-const activeMenu = computed(() => route.path);
-const currentTitle = computed(() => titleMap[route.path] || 'flicoAgent Studio');
+const editingWorkflow = computed(() => route.name === 'ai-studio-workflow-editor');
+const activeMenu = computed(() => editingWorkflow.value ? '/view/ai-studio/workflows' : route.path);
+const currentTitle = computed(() => editingWorkflow.value ? '工作流编辑器' : titleMap[route.path] || 'flicoAgent Studio');
 
 function onSelectMenu(path) {
+  navOpen.value = false;
   if (path && path !== route.path) {
     router.push(path);
   }
 }
 
 function openAuthDrawer() {
+  navOpen.value = false;
   authDraft.mode = studioStore.auth.mode;
   authDraft.keyId = studioStore.auth.keyId;
   authDraft.secret = studioStore.auth.secret;
@@ -328,5 +338,23 @@ onMounted(() => {
 .auth-actions {
   display: flex;
   gap: 10px;
+}
+
+.nav-toggle, .nav-cover { display: none; }
+@media (max-width: 1110px) {
+  .workflow-mode {
+    .nav-toggle { display: block; color: #c8d3e8; background: transparent; border: 0; padding: 5px; font-size: 18px; cursor: pointer; }
+    .nav-cover { display: block; position: fixed; inset: 0; z-index: 19; border: none; background: #070b1380; }
+    .studio-sidebar { display: none; }
+    &.nav-open .studio-sidebar { display: flex; position: fixed; inset: 0 auto 0 0; z-index: 20; overflow: auto; }
+    .studio-content { padding: 8px; }
+    .studio-header { padding: 0 10px; }
+  }
+}
+@media (max-width: 620px) {
+  .workflow-mode {
+    .studio-header :deep(.el-tag) { display: none; }
+    .page-title { font-size: 14px; }
+  }
 }
 </style>

@@ -170,6 +170,77 @@ describe('E10 双模式多用户与多租户配置管理台（Mode A + Mode B）
     });
   });
 
+  it('工作流 HTTP 接口校验身份、隔离发布快照，并在回滚后按旧版运行', async () => {
+    const fixture = await mkdtemp(join(tmpdir(), 'workflow-access-'));
+    const app = await NestFactory.create(AppModule.register({
+      ai: {
+        store: { trace: join(fixture, 'trace'), memory: join(fixture, 'memory') },
+        workflows: { path: join(fixture, 'workflows'), tools: ['calculator'] },
+        access: {
+          store: { driver: 'file', path: join(fixture, 'policies.json') },
+          keys: {
+            editor: { secret: 'test-editor', scope: 'team', admin: true },
+            viewer: { secret: 'test-viewer', scope: 'team' },
+          },
+        },
+      },
+    }), { logger: false, rawBody: true });
+    const root = '/api/ai/workflows';
+    const post = async (route, payload) => {
+      const path = root + route;
+      const body = JSON.stringify(payload);
+      const res = await invokeApp(app, {
+        method: 'POST', path, body, headers: signHmacHeaders('editor', 'test-editor', 'POST', path, body),
+      });
+      assert.equal(res.status, 201, res.text);
+      return res.body.data;
+    };
+    try {
+      await app.init();
+      const unsigned = await invokeApp(app, { path: root, headers: signLegacyHeaders() });
+      assert.equal(unsigned.status, 401);
+      const denied = await invokeApp(app, {
+        path: root, headers: signHmacHeaders('viewer', 'test-viewer', 'GET', root),
+      });
+      assert.equal(denied.status, 403);
+      const { example } = await import('../../app/pages/ai-studio/utils/workflow.js');
+      const definition = example();
+      const amount = definition.nodes.find(n => n.id === 'amount');
+      amount.breakpoint = true;
+      await post('/import', { definition });
+      await post('/demo/validate', { definition });
+      const input = { price: 50, qty: 2 };
+      const debug = await post('/demo/debug', { definition, input });
+      assert.equal(debug.pause.kind, 'breakpoint');
+      const resumed = await post('/runs/' + debug.id + '/resume', { pauseId: debug.pause.id });
+      assert.equal(resumed.output.amount, 100);
+      await post('/demo/draft', { revision: 0, definition });
+      await post('/demo/publish', { revision: 1 });
+      amount.input.expression = 'price * qty + 10';
+      await post('/demo/draft', { revision: 2, definition });
+      await post('/demo/publish', { revision: 3 });
+      const v2 = await post('/demo/run', { input });
+      assert.equal(v2.version, 2);
+      assert.equal(v2.output.amount, 110);
+      const rolled = await post('/demo/rollback', { revision: 4, version: 1 });
+      assert.deepEqual(rolled.draft, definition);
+      const listed = await invokeApp(app, {
+        path: root, headers: signHmacHeaders('editor', 'test-editor', 'GET', root),
+      });
+      assert.equal(listed.status, 200);
+      assert.deepEqual(listed.body.data, [{
+        id: 'demo', name: definition.name, nodeCount: definition.nodes.length, revision: 5,
+        published: 1, hasChanges: true, updatedAt: rolled.updatedAt,
+      }]);
+      const v1 = await post('/demo/run', { input, definition });
+      assert.equal(v1.version, 1);
+      assert.equal(v1.output.amount, 100);
+    } finally {
+      await app.close();
+      await rm(fixture, { recursive: true, force: true });
+    }
+  });
+
   describe('2. 模式 A（API Key / 租户级）全生命周期、加密落盘、双层配额与门禁', () => {
     it('验证 Admin 门禁、创建/脱敏/验签/轮换/禁用及租户+Key 双层 429 配额', async () => {
       const fixture = await mkdtemp(join(tmpdir(), 'e10-mode-a-'));

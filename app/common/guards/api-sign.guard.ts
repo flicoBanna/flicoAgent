@@ -27,6 +27,7 @@ const accessRoute = /^\/api\/ai\/access(?:\/.*)?$/i;
 const mcpServerRoute = /^\/api\/ai\/mcp\/?$/i;
 const mcpManageRoute = /^\/api\/ai\/mcp\/(?:servers(?:\/[^/]+\/(?:ping|reconnect|refresh))?|resources(?:\/read)?|prompts(?:\/get)?)\/?$/i;
 const triggerWebhookInvokeRoute = /^\/api\/ai\/triggers\/webhooks\/[^/]+\/?$/i;
+const workflowRoute = /^\/api\/ai\/workflows(?:\/.*)?$/i;
 const triggerManageRoute = /^\/api\/ai\/triggers(?:\/(?:executions|cron(?:\/[^/]+(?:\/fire)?)?|webhooks(?:\/[^/]+)?))?\/?$/i;
 const signingWindowMs = 5 * 60 * 1000;
 const REQUEST_VERIFIED = Symbol('ApiSignGuardVerified');
@@ -169,7 +170,7 @@ export class ApiSignGuard implements CanActivate {
       return this.verifyStandardApi(request);
     }
 
-    if (ragManagement || accessManagement || isMcpManage || isTriggerManage || agentRoute.test(request.path)) {
+    if (ragManagement || accessManagement || isMcpManage || isTriggerManage || workflowRoute.test(request.path) || agentRoute.test(request.path)) {
       const access = this.config.get<AgentAccessOptions>('ai.access');
       if (request.headers['x-agent-key-id'] !== undefined || request.headers['x-agent-nonce'] !== undefined) {
         return this.verifyAgentSignature(request, access?.keys).then(() => {

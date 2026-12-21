@@ -328,7 +328,7 @@ module.exports = {
 
 ## Built-in Frontend Agent Studio (`/view/ai-studio`)
 
-The framework includes an out-of-the-box dark-theme Agent Studio web console under `app/pages/ai-studio/`, built on the existing Vue 3 + Vite 8 + Element Plus + Pinia + Vue Router + `markdown-it` + ECharts stack with zero additional npm dependencies.
+The framework includes an out-of-the-box dark-theme Agent Studio web console under `app/pages/ai-studio/`, built on the existing Vue 3 + Vite 8 + Element Plus + Pinia + Vue Router + `markdown-it` + ECharts + Vue Flow stack.
 
 ### Build & Access
 
@@ -343,7 +343,7 @@ await frontendBuild('production');
 serverStart({ name: 'my-app' });
 ```
 
-Use `frontendBuild('local')` for local hot-reload development. Once built, open `/view/ai-studio` (routes: `/view/ai-studio/playground`, `/view/ai-studio/runs`, `/view/ai-studio/rag`, `/view/ai-studio/analytics`, `/view/ai-studio/access`).
+Use `frontendBuild('local')` for local hot-reload development. Once built, open `/view/ai-studio` (routes: `/view/ai-studio/playground`, `/view/ai-studio/workflows`, `/view/ai-studio/runs`, `/view/ai-studio/rag`, `/view/ai-studio/analytics`, `/view/ai-studio/access`).
 
 ### Dual-Mode Authentication
 
@@ -352,13 +352,14 @@ An **Auth Settings** drawer in the studio header lets operators switch between t
 - **Browser Session Mode (default)**: attaches `s_t` / `s_sign` and same-origin cookies for `ai.access.authorize(request)`.
 - **Service Key HMAC Mode**: signs requests in-browser via WebCrypto `HMAC-SHA256` with `x-agent-key-id`, `x-agent-nonce`, `s_t`, and `s_sign`, matching `ApiSignGuard` for scoped testing, approval workflows, or RAG administration.
 
-### Four Core Modules
+### Studio Modules
 
 1. **Playground**: Agent-filtered persistent thread list (create, rename, clear history, delete), live SSE streaming chat with abort and `delta_reset` support, collapsible step timeline, XSS-safe Markdown (`html: false`) with clickable `[cite:...]` citation drawer lookup, and inline approve/reject controls when a run pauses at `waiting_approval`.
 2. **Runs / Graph / Approval**: Top pending-approval queue, paginated run table with status filters and active-run cancellation, ECharts LangGraph state-graph visualization (`react` / `plan-and-execute` / `reflection`) highlighting visited nodes, and interactive multi-agent delegation tree navigation.
 3. **RAG / Wiki**: Retrieval preview debugger with Metadata ACL filters (`scope`, `department`, `tags`, `docIdPrefix`, `effectiveAt`), indexed document management with delete & full rebuild report, and an in-place LLM Wiki browser with source chunk inspection.
 4. **Analytics**: ECharts dashboards for recent Input/Output token trends, model latency trends, and run status distribution, live `GET /api/ai/quota` progress bars, and a desensitized `GET /api/ai/agent/config` runtime overview.
 5. **Access (`/view/ai-studio/access`)**: Dual-mode multi-tenant and multi-user management console covering **Mode A (API Keys / Tenants)**, **Mode B (Business User / Role / Department Bindings)**, **Scope Quota & Forced RAG ACL Policies**, and an **Effective Access & Quota Simulator**, applying changes live without server restarts.
+6. [Visual Workflows](visual-workflows.md) supports drag-and-drop LangGraph orchestration, branching, loops, parallel branches, approvals, breakpoints, JSON import/export, publishing and rollback. Open `/view/ai-studio/workflows` to search by name or ID, filter by publication status, and create or duplicate drafts. Choose the order approval template to run the calculator example without a model key. Studio administrators can edit and run workflows. Approvers need `approve` in the same tenant.
 
 ### Dual-Mode Multi-User & Multi-Tenant Management (`/api/ai/access/*`)
 

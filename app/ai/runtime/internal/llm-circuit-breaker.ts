@@ -163,6 +163,8 @@ export function classifyLlmError(error: unknown, timedOut = false): LlmErrorClas
  */
 export function sanitizeLlmFallbackMessage(event: LlmFallbackEvent): string {
   switch (event.reason) {
+    case 'overloaded':
+      return 'Model "' + event.fromModel + '" at capacity, switched to "' + event.toModel + '"';
     case 'circuit_open':
       return `Model "${event.fromModel}" circuit is ${event.circuitState ?? 'open'}; switched to "${event.toModel}"`;
     case 'rate_limit':

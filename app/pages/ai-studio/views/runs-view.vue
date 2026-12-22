@@ -158,6 +158,8 @@
                 </div>
               </div>
 
+              <RunReview v-if="!isActiveStatus(selectedRun.status)" :key="selectedRun.runId" :run-id="selectedRun.runId" />
+
               <!-- 详情内审批操作 -->
               <div
                 v-if="selectedRun.status === 'waiting_approval' && selectedRun.approval"
@@ -244,6 +246,12 @@
             </div>
           </el-tab-pane>
 
+          <el-tab-pane label="执行回放与调试" name="replay">
+            <RunReplay v-if="!loadingDetail && selectedRun?.steps?.length" :key="selectedRun.runId"
+              :run="selectedRun" :visible="activeDetailTab === 'replay'" @select-run="selectRun" />
+            <el-empty v-else description="暂无可回放的执行步骤" />
+          </el-tab-pane>
+
           <el-tab-pane label="状态图拓扑 (LangGraph)" name="graph">
             <div class="graph-toolbar">
               <span class="muted">循环模式：</span>
@@ -278,6 +286,8 @@ import {
   buildGraphChartOption,
   extractVisitedGraphNodes,
 } from '../utils/studio-metrics.js';
+import RunReplay from '../components/run-replay.vue';
+import RunReview from '../components/run-review.vue';
 import StepTimeline from '../components/step-timeline.vue';
 import EchartPanel from '../components/echart-panel.vue';
 
@@ -347,7 +357,9 @@ function formatJson(value) {
 async function loadRuns() {
   loadingList.value = true;
   try {
-    const res = await aiApi.listRuns({ limit: limit.value, offset: offset.value }, studioStore.auth);
+    const auth = studioStore.auth;
+    const res = await aiApi.listRuns({ limit: limit.value, offset: offset.value }, auth);
+    if (auth !== studioStore.auth) return;
     runs.value = (res && res.data && Array.isArray(res.data.items)) ? res.data.items : [];
   } catch (error) {
     ElMessage.error(error.message || '加载运行记录失败');
@@ -356,11 +368,15 @@ async function loadRuns() {
   }
 }
 
+let selection = 0;
 async function selectRun(runId) {
   if (!runId) return;
+  const request = ++selection;
   loadingDetail.value = true;
+  selectedRun.value = null;
   try {
     const res = await aiApi.getRun(runId, studioStore.auth);
+    if (selection !== request) return;
     selectedRun.value = (res && res.data) || null;
     if (route.query.runId !== runId) {
       router.replace({ path: '/view/ai-studio/runs', query: { runId } });
@@ -368,7 +384,7 @@ async function selectRun(runId) {
   } catch (error) {
     ElMessage.error(error.message || '加载运行详情失败');
   } finally {
-    loadingDetail.value = false;
+    if (selection === request) loadingDetail.value = false;
   }
 }
 
@@ -444,6 +460,15 @@ function nextPage() {
   offset.value += limit.value;
   loadRuns();
 }
+
+watch(() => studioStore.auth, () => {
+  selection++;
+  selectedRun.value = null;
+  loadingDetail.value = false;
+  runs.value = [];
+  offset.value = 0;
+  loadRuns();
+});
 
 watch(() => route.query.runId, (nextRunId) => {
   if (typeof nextRunId === 'string' && nextRunId && (!selectedRun.value || selectedRun.value.runId !== nextRunId)) {

@@ -170,6 +170,53 @@ describe('E10 双模式多用户与多租户配置管理台（Mode A + Mode B）
     });
   });
 
+  it('在线评测和反馈按身份隔离、校验权限并保留并发写入，模型统计仅限管理员', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'run-review-'));
+    const app = await NestFactory.create(AppModule.register({ ai: {
+      reviewPath: join(dir, 'reviews'), store: { trace: join(dir, 'trace'), memory: join(dir, 'memory') },
+      access: { store: { driver: 'file', path: join(dir, 'policies.json') }, keys: {
+        alice: { scope: 'team', secret: 'test-alice', admin: true },
+        bob: { scope: 'team', secret: 'test-bob' },
+        other: { scope: 'other', secret: 'test-other' },
+      } },
+    } }), { logger: false, rawBody: true });
+    const send = (key, path, payload) => {
+      const body = payload ? JSON.stringify(payload) : '';
+      const method = payload ? 'POST' : 'GET';
+      return invokeApp(app, { method, path, body, headers: signHmacHeaders(key, 'test-' + key, method, path, body) });
+    };
+    try {
+      await app.init();
+      const trace = app.get(require('../../dist/ai/trace/trace.service').TraceService);
+      const run = await trace.createRun('test', 'question', 'thread', 'team', {
+        output: 'hello', status: 'succeeded', modelDurationMs: 90,
+        steps: [{ type: 'tool', name: 'calculator', iteration: 1, timestamp: new Date().toISOString() }],
+      });
+      const root = '/api/ai/agent/runs/' + run.runId;
+      const feedback = root + '/feedback';
+      assert.equal((await send('other', feedback)).status, 404);
+      assert.equal((await send('bob', '/api/ai/agent/model-stats')).status, 403);
+      assert.equal((await send('alice', '/api/ai/agent/model-stats')).status, 200);
+      assert.equal((await send('alice', feedback, { rating: 9 })).status, 400);
+      assert.equal((await send('alice', root + '/evaluate', { custom: 'ignored' })).status, 400);
+      const writes = await Promise.all([
+        send('alice', feedback, { rating: 4, comment: ' useful ' }),
+        send('alice', root + '/evaluate', { contains: 'hello', capability: 'calculator', maxModelMs: 100, maxTokens: 500 }),
+      ]);
+      for (const res of writes) assert.equal(res.status, 201, res.text);
+      const saved = (await send('alice', feedback)).body.data;
+      assert.equal(saved.feedback.comment, 'useful');
+      assert.equal(saved.evaluation.score, 83);
+      assert.equal(saved.evaluation.passed, false);
+      assert.deepEqual((await send('bob', feedback)).body.data, {});
+      assert.equal((await send('alice', root + '/evaluate', { contains: 'hello' })).body.data.evaluation.score, 100);
+      assert.equal((await send('alice', feedback, { rating: 5 })).body.data.evaluation.score, 100);
+    } finally {
+      await app.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('工作流 HTTP 接口校验身份、隔离发布快照，并在回滚后按旧版运行', async () => {
     const fixture = await mkdtemp(join(tmpdir(), 'workflow-access-'));
     const app = await NestFactory.create(AppModule.register({

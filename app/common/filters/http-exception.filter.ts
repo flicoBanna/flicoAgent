@@ -1,6 +1,7 @@
 import { ArgumentsHost, Catch, HttpException, HttpStatus } from '@nestjs/common';
 import { BaseExceptionFilter, HttpAdapterHost } from '@nestjs/core';
 import { ConfigService } from '../../config/config.service';
+import { ModelOverloadedException } from '../exceptions/model-overloaded.exception';
 import { LoggerProvider } from '../../extend/logger.provider';
 
 @Catch()
@@ -19,7 +20,8 @@ export class HttpExceptionFilter extends BaseExceptionFilter {
       : '';
     const templateNotFound = message.includes('template not found');
 
-    if (!templateNotFound && exception instanceof HttpException && exception.getStatus() < 500) {
+    if (exception instanceof ModelOverloadedException
+      || (!templateNotFound && exception instanceof HttpException && exception.getStatus() < 500)) {
       super.catch(exception, host);
       return;
     }

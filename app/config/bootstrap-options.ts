@@ -63,6 +63,8 @@ export interface LlmModelCapabilities {
 }
 
 export interface LlmModelOptions extends LlmGenerationOptions {
+  /** 每个进程的在途调用上限，满载时直接切备，默认不限。 */
+  maxConcurrent?: number;
   provider?: string;
   baseURL?: string;
   model?: string;
@@ -80,7 +82,14 @@ export interface LlmModelOptions extends LlmGenerationOptions {
   use?: LlmProvider | (new (config: LlmModelOptions) => LlmProvider);
 }
 
+type RoutingStrategy = 'ordered' | 'cost' | 'latency' | 'balanced';
+
 export interface LlmOptions extends LlmGenerationOptions {
+  routing?: {
+    strategy?: RoutingStrategy;
+    byPurpose?: Record<string, RoutingStrategy>;
+    expectedOutputTokens?: number;
+  };
   default?: string;
   /** 全局默认备用模型注册名链 */
   fallbacks?: string[];
@@ -426,6 +435,8 @@ export interface AiQuotaOptions {
 }
 
 export interface AiOptions {
+  /** 按访问身份和运行隔离的反馈与评测目录。 */
+  reviewPath?: string;
   llm?: LlmOptions;
   embedding?: EmbeddingOptions;
   rag?: RagOptions;

@@ -286,8 +286,15 @@ export const aiApi = {
   runAgentStream(body, { auth, signal, onEvent }) {
     return aiStream({ method: 'POST', path: '/api/ai/agent/run/stream', body, auth, signal, onEvent });
   },
+  modelStats(auth) {
+    return aiRequest({ path: '/api/ai/agent/model-stats', auth });
+  },
   listRuns(query, auth) {
     return aiRequest({ method: 'GET', path: '/api/ai/agent/runs', query, auth });
+  },
+  reviewRun(runId, action, body, auth) {
+    return aiRequest({ method: body === undefined ? 'GET' : 'POST',
+      path: '/api/ai/agent/runs/' + encodeURIComponent(runId) + '/' + action, body, auth });
   },
   getRun(runId, auth) {
     return aiRequest({ method: 'GET', path: `/api/ai/agent/runs/${encodeURIComponent(runId)}`, auth });

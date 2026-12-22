@@ -1095,6 +1095,157 @@
         }
       }
     },
+    "/api/ai/agent/model-stats": {
+      "get": {
+        "summary": "管理员查看当前进程模型策略、调用计数、并发、熔断和移动平均延迟",
+        "responses": {
+          "200": {
+            "description": "包含 strategy、byPurpose 与 items 的统计快照"
+          },
+          "403": {
+            "description": "需要管理权限"
+          }
+        }
+      }
+    },
+    "/api/ai/agent/runs/{runId}/feedback": {
+      "parameters": [
+        {
+          "name": "runId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "读取个人反馈和最近一次在线评测",
+        "responses": {
+          "200": {
+            "description": "当前身份最近一次反馈和评测结果，未保存的部分省略。"
+          },
+          "401": {
+            "description": "鉴权失败"
+          },
+          "404": {
+            "description": "运行不存在或无权访问"
+          },
+          "409": {
+            "description": "运行未结束"
+          }
+        }
+      },
+      "post": {
+        "summary": "保存或更新个人评分",
+        "responses": {
+          "201": {
+            "description": "当前身份最近一次反馈和评测结果，未保存的部分省略。"
+          },
+          "401": {
+            "description": "鉴权失败"
+          },
+          "404": {
+            "description": "运行不存在或无权访问"
+          },
+          "409": {
+            "description": "运行未结束"
+          },
+          "400": {
+            "description": "参数无效"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "rating": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5
+                  },
+                  "comment": {
+                    "type": "string",
+                    "maxLength": 1000
+                  }
+                },
+                "required": [
+                  "rating"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/ai/agent/runs/{runId}/evaluate": {
+      "parameters": [
+        {
+          "name": "runId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "按等权规则评测已结束的运行并保存结果",
+        "responses": {
+          "201": {
+            "description": "当前身份最近一次反馈和评测结果，未保存的部分省略。"
+          },
+          "401": {
+            "description": "鉴权失败"
+          },
+          "404": {
+            "description": "运行不存在或无权访问"
+          },
+          "409": {
+            "description": "运行未结束"
+          },
+          "400": {
+            "description": "参数无效"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "contains": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "capability": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "maxModelMs": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "maxTokens": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/ai/agent/runs/{runId}": {
       "get": {
         "summary": "查询运行详情",

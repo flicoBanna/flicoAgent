@@ -1275,6 +1275,18 @@ export class AiController {
       });
   }
 
+  @Get('agent/model-stats')
+  async modelStats(@Req() request: Request) {
+    if (!request.agentRunAccess?.admin && (request.agentRunAccess || !await this.accessControl?.isLocalAdminBypassAllowed(request))) {
+      throw new ForbiddenException('仅管理员可查看进程模型统计');
+    }
+    const routing = readLlmConfig(this.configService)?.routing;
+    return { success: true, data: {
+      strategy: routing?.strategy ?? 'ordered', byPurpose: routing?.byPurpose ?? {},
+      items: this.planner?.getModelStats() ?? [],
+    } };
+  }
+
   @Get('agent/config')
   async getAgentConfig(): Promise<AgentConfigResponse> {
     const ai = this.configService.get<Record<string, unknown>>('ai');

@@ -433,6 +433,7 @@ describe('P0 生产底座加固（E01–E03）', () => {
     const methodNames = Object.fromEntries(Object.entries(RequestMethod).map(([k, v]) => [v, k.toLowerCase()]));
     const controllers = [
       require('../../dist/ai/ai.controller').AiController,
+      require('../../dist/ai/eval/run-review.controller').RunReviewController,
       require('../../dist/ai/rag/rag.controller').RagController,
       require('../../dist/ai/access/access.controller').AccessController,
       require('../../dist/ai/mcp/mcp.controller').McpController,

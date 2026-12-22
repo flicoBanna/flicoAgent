@@ -48,6 +48,25 @@
     </section>
 
     <!-- 实时租户配额面板 -->
+    <section v-if="routing" class="panel-card">
+      <h3>模型路由与负载 · {{ strategyNames[routing.strategy] }}</h3>
+      <p class="muted">当前进程启动以来的统计，耗时为成功调用的指数移动平均值。智能改选仅统计首选模型发生变化且成功的调用。</p>
+      <el-tag v-for="(strategy, purpose) in routing.byPurpose" :key="purpose">{{ purpose }} · {{ strategyNames[strategy] }}</el-tag>
+      <el-table :data="routing.items" empty-text="当前进程暂无模型调用" size="small">
+        <el-table-column prop="model" label="模型" min-width="130" />
+        <el-table-column prop="circuit" label="熔断状态" />
+        <el-table-column label="在途 / 上限" width="110">
+          <template #default="{ row }">{{ row.active }} / {{ row.limit || '不限' }}</template>
+        </el-table-column>
+        <el-table-column prop="latencyMs" label="耗时 ms" />
+        <el-table-column prop="routed" label="智能改选" />
+        <el-table-column prop="succeeded" label="成功" />
+        <el-table-column prop="overloaded" label="满载跳过" />
+        <el-table-column prop="failed" label="失败" />
+        <el-table-column prop="cancelled" label="取消" />
+      </el-table>
+    </section>
+
     <section class="panel-card">
       <div class="panel-header">
         <span class="panel-title">当前调用方配额状态 (GET /api/ai/quota)</span>
@@ -342,7 +361,7 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted } from 'vue';
+import { ref, reactive, computed, onMounted, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { aiApi } from '../api/ai-client.js';
 import { useAiStudioStore } from '../store/studio.js';
@@ -468,15 +487,23 @@ async function flushOtelSpans() {
   }
 }
 
+const strategyNames = { ordered: '按配置顺序', balanced: '成本与延迟均衡', cost: '成本优先', latency: '延迟优先' };
+const routing = ref(null);
+watch(() => studioStore.auth, () => { routing.value = null; });
+
 async function refreshAll() {
   loading.value = true;
   try {
-    const [runsRes, obsRes] = await Promise.all([
+    const auth = studioStore.auth;
+    const [runsRes, obsRes, stats] = await Promise.all([
       aiApi.listRuns({ limit: 100, offset: 0 }, studioStore.auth),
       aiApi.getObservabilityMetrics(studioStore.auth).catch(() => null),
+      aiApi.modelStats(auth).catch(() => null),
       studioStore.refreshMetadata(),
       loadOtelSpans(),
     ]);
+    if (auth !== studioStore.auth) return;
+    routing.value = stats?.data ?? null;
     runs.value = (runsRes && runsRes.data && Array.isArray(runsRes.data.items)) ? runsRes.data.items : [];
     otelMetrics.value = (obsRes && obsRes.data) ? obsRes.data : null;
   } catch (error) {

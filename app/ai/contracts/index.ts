@@ -172,6 +172,7 @@ export type LlmFallbackReason =
   | 'server_error'
   | 'timeout'
   | 'network_error'
+  | 'overloaded'
   | 'circuit_open';
 
 /**

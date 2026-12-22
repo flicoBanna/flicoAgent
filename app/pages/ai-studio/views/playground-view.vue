@@ -159,6 +159,7 @@
               </el-button>
             </div>
 
+            <RunReview v-if="msg.runId && msg.status === 'succeeded'" :run-id="msg.runId" compact />
             <div v-if="msg.steps && msg.steps.length > 0" class="msg-steps">
               <el-collapse>
                 <el-collapse-item :title="`执行步骤时间线 (${msg.steps.length} 步)`">
@@ -298,6 +299,7 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { aiApi } from '../api/ai-client.js';
+import RunReview from '../components/run-review.vue';
 import StepTimeline from '../components/step-timeline.vue';
 import { useAiStudioStore } from '../store/studio.js';
 import { renderMarkdownWithCitations } from '../utils/markdown.js';
@@ -778,6 +780,7 @@ async function sendMessage() {
           }
         } else if (evt.event === 'done' && evt.data) {
           const run = evt.data.data || evt.data;
+          if (run.runId) reactiveMsg.runId = run.runId;
           reactiveMsg.status = run.status || 'succeeded';
           if (typeof run.output === 'string' && run.output) {
             reactiveMsg.content = run.output;

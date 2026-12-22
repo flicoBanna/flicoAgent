@@ -1,4 +1,5 @@
 import { Injectable, Optional } from '@nestjs/common';
+import { ModelOverloadedException } from '../../../common/exceptions/model-overloaded.exception';
 import type { ChatOpenAI } from '@langchain/openai';
 import {
   AIMessage,
@@ -42,6 +43,7 @@ import {
   resolveLlmCandidates,
   type ResolvedLlm,
 } from '../internal/load-llm-config';
+import { orderModels } from '../internal/model-routing';
 import { toLangChainMultimodalContent } from '../internal/multimodal';
 
 /**
@@ -167,6 +169,9 @@ interface JsonPlan {
 }
 
 interface ResilienceRunOptions extends LlmGenerationOptions {
+  messages: LlmMessage[];
+  tools: unknown[];
+  purpose?: ModelCallPurpose;
   model?: string;
   fallbacks?: string[];
   signal?: AbortSignal;
@@ -294,6 +299,17 @@ function createAbortError(message: string): Error {
  */
 @Injectable()
 export class LangChainPlannerService {
+  private readonly stats = new Map<string, {
+    routed: number; active: number; overloaded: number; succeeded: number; failed: number; cancelled: number; latencyMs?: number;
+  }>();
+
+  getModelStats() {
+    return Array.from(this.stats, ([model, stats]) => ({
+      model, ...stats, circuit: this.circuitBreaker.getState(model).state,
+      limit: readLlmConfig(this.config)?.models?.[model]?.maxConcurrent,
+    }));
+  }
+
   private readonly circuitBreaker: LlmCircuitBreakerService;
   private readonly usageListeners = new Set<ModelUsageListener>();
 
@@ -489,7 +505,7 @@ export class LangChainPlannerService {
   ): Promise<LangChainPlanResult> {
     const startedAt = Date.now();
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
-      options,
+      { ...options, purpose: options.purpose ?? 'plan', messages, tools },
       async (resolved, attemptSignal, callbacks) => {
         const adapted = this.adaptCandidatePlanInput(resolved, messages, tools, options);
         const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
@@ -533,7 +549,7 @@ export class LangChainPlannerService {
   ): Promise<LlmChatResult> {
     const startedAt = Date.now();
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
-      options,
+      { ...options, messages, tools: options.tools ?? [] },
       async (resolved, attemptSignal) => {
         const adapted = this.adaptCandidateChatInput(resolved, messages, options);
         const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
@@ -608,7 +624,7 @@ export class LangChainPlannerService {
   ): Promise<LlmChatResult> {
     const startedAt = Date.now();
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
-      options,
+      { ...options, messages, tools: options.tools ?? [] },
       async (resolved, attemptSignal, callbacks) => {
         const adapted = this.adaptCandidateChatInput(resolved, messages, options);
         const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
@@ -712,7 +728,8 @@ export class LangChainPlannerService {
       throw createAbortError('Planner invocation aborted');
     }
 
-    const { candidates } = resolveLlmCandidates(this.config, options.model, options.fallbacks);
+    const chain = resolveLlmCandidates(this.config, options.model, options.fallbacks);
+    const candidates = orderModels(this.config, chain.candidates, options.messages, options.tools, options, this.stats);
     const hasFallbacks = candidates.length > 1;
     const cbPolicy = resolveCircuitBreakerConfig(this.config, hasFallbacks);
     const fallbacks: LlmFallbackEvent[] = [];
@@ -725,6 +742,23 @@ export class LangChainPlannerService {
 
       const candidateKey = candidates[i];
       const nextModel = candidates[i + 1];
+      const llmConfig = readLlmConfig(this.config);
+      const candidateModelCfg = llmConfig?.models?.[candidateKey];
+      const limit = candidateModelCfg?.maxConcurrent;
+      const stats = this.stats.get(candidateKey) ?? {
+        routed: 0, active: 0, overloaded: 0, succeeded: 0, failed: 0, cancelled: 0, latencyMs: undefined,
+      };
+      this.stats.set(candidateKey, stats);
+      if (typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 && stats.active >= limit) {
+        stats.overloaded++;
+        if (!nextModel) throw new ModelOverloadedException();
+        const event: LlmFallbackEvent = {
+          fromModel: candidateKey, toModel: nextModel, reason: 'overloaded', code: 'LLM_OVERLOADED', attempt: i + 1,
+        };
+        fallbacks.push(event);
+        await options.onFallback?.(event);
+        continue;
+      }
       const acquired = this.circuitBreaker.tryAcquire(candidateKey, cbPolicy);
 
       if (!acquired.allowed) {
@@ -746,8 +780,6 @@ export class LangChainPlannerService {
       }
 
       const { isProbe } = acquired;
-      const llmConfig = readLlmConfig(this.config);
-      const candidateModelCfg = llmConfig?.models?.[candidateKey];
       const candidateWindow = typeof candidateModelCfg?.contextWindow === 'number'
         && Number.isSafeInteger(candidateModelCfg.contextWindow)
         && candidateModelCfg.contextWindow > 0
@@ -774,64 +806,66 @@ export class LangChainPlannerService {
       }
 
       const timeoutMs = resolved.params.timeoutMs;
-      const needsController = Boolean(options.signal || (timeoutMs !== undefined && timeoutMs > 0));
-      let attemptController: AbortController | undefined;
+      const attemptController = new AbortController();
       let timedOut = false;
       let timer: NodeJS.Timeout | undefined;
       let onCallerAbort: (() => void) | undefined;
-      let timeoutPromise: Promise<never> | undefined;
-
-      if (needsController) {
-        attemptController = new AbortController();
-        if (options.signal) {
-          onCallerAbort = () => attemptController!.abort(options.signal?.reason);
-          if (options.signal.aborted) {
-            attemptController.abort(options.signal.reason);
-          } else {
-            options.signal.addEventListener('abort', onCallerAbort, { once: true });
-          }
+      const interrupted = options.signal || timeoutMs ? new Promise<never>((_, reject) => {
+        const interrupt = (error: Error) => {
+          reject(error);
+          attemptController.abort(error);
+        };
+        onCallerAbort = () => interrupt(createAbortError('Planner invocation aborted'));
+        options.signal?.addEventListener('abort', onCallerAbort, { once: true });
+        if (timeoutMs && timeoutMs > 0) {
+          timer = setTimeout(() => {
+            timedOut = true;
+            const error = new Error('LLM request timed out after ' + timeoutMs + 'ms');
+            error.name = 'TimeoutError';
+            interrupt(error);
+          }, timeoutMs);
+          timer.unref?.();
         }
-        if (timeoutMs !== undefined && timeoutMs > 0) {
-          timeoutPromise = new Promise<never>((_resolve, reject) => {
-            timer = setTimeout(() => {
-              timedOut = true;
-              const timeoutErr = new Error(`LLM request timed out after ${timeoutMs}ms`);
-              timeoutErr.name = 'TimeoutError';
-              attemptController!.abort(timeoutErr);
-              reject(timeoutErr);
-            }, timeoutMs);
-            timer.unref?.();
-          });
-        }
-      }
+      }) : undefined;
 
       let deltaPending = false;
       const callbacks: AttemptCallbacks = {
         markDeltaEmitted: () => {
+          attemptController.signal.throwIfAborted();
           deltaPending = true;
         },
         markDeltaReset: () => {
+          attemptController.signal.throwIfAborted();
           deltaPending = false;
         },
       };
 
+      const started = Date.now();
       try {
-        const attemptPromise = runAttempt(resolved, attemptController?.signal, callbacks);
-        if (timeoutPromise) {
-          attemptPromise.catch(() => undefined);
-        }
-        const value = timeoutPromise
-          ? await Promise.race([attemptPromise, timeoutPromise])
-          : await attemptPromise;
-
+        // Non-cooperative providers retain their slot until the actual operation settles.
+        stats.active++;
+        const attempt = (async () => {
+          try {
+            return await runAttempt(resolved, attemptController.signal, callbacks);
+          } finally {
+            stats.active--;
+          }
+        })();
+        const value = interrupted ? await Promise.race([attempt, interrupted]) : await attempt;
+        stats.succeeded++;
+        if (i === 0 && candidateKey !== chain.primary) stats.routed++;
+        const duration = Math.max(1, Date.now() - started);
+        stats.latencyMs = stats.latencyMs === undefined ? duration : Math.round(stats.latencyMs * 0.8 + duration * 0.2);
         this.circuitBreaker.recordSuccess(candidateKey, isProbe);
         return { value, modelKey: candidateKey, fallbacks };
       } catch (err: unknown) {
         if (options.signal?.aborted) {
+          stats.cancelled++;
           this.circuitBreaker.releaseProbe(candidateKey, isProbe);
           throw err;
         }
 
+        stats.failed++;
         const classification = classifyLlmError(err, timedOut);
         if (!classification.retryable) {
           this.circuitBreaker.releaseProbe(candidateKey, isProbe);

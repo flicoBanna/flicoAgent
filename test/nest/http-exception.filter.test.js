@@ -57,6 +57,15 @@ describe('全局异常 Filter（不启动服务）', () => {
     }
   });
 
+  it('模型满载保留 503，其他服务异常仍隐藏内部消息', () => {
+    const { ModelOverloadedException } = require('../../dist/common/exceptions/model-overloaded.exception');
+    filter.catch(new ModelOverloadedException(), host);
+    assert.strictEqual(result.status, 503);
+    assert.strictEqual(result.body.message, 'LLM_OVERLOADED');
+    filter.catch(new HttpException('private failure', 503), host);
+    expectNetworkError();
+  });
+
   it('HTTP 500 异常也统一为 50000', () => {
     filter.catch(new InternalServerErrorException('internal error'), host);
     expectNetworkError();

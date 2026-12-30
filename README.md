@@ -315,35 +315,182 @@ Declare `outputSchema` (JSON Schema) and optional `maxOutputRetries` (default `2
 - **Per-Task Cost Cap**: Configure `maxCostPerTask` / `maxTokensPerTask` globally (`ai.runtime`), per quota (`ai.quota`), per Agent (`defineAgent`), or per request (`maxCost` / `maxTokens`). Effective caps take the strictest minimum (callers can only tighten, never loosen, admin caps), enforce pre-call checks with dynamic `maxTokens` clamping, carry across multi-turn loops, approval resumes, and delegated child runs, and fail fast with HTTP `429` (`TASK_COST_LIMIT_EXCEEDED`).
 
 ```js
-// config/config.local.js snippet
-ai: {
-  llm: {
-    default: 'standard',
-    fallbacks: ['cheap', 'reasoning', 'vision', 'longctx_cheap', 'structured'],
-    routing: {
-      strategy: 'smart',
-      budget: { enabled: true, warningThresholdRatio: 0.8, action: 'downgrade_and_warn' },
+// Full configuration example for config/config.local.js (or config.default.js / serverStart({ ai }) / AppModule.register({ ai }))
+module.exports = {
+  ai: {
+    // 1. Model pool, capabilities, pricing, versions, and smart routing
+    llm: {
+      default: 'standard',
+      fallbacks: ['cheap', 'reasoning', 'vision', 'longctx_cheap', 'structured'],
+
+      routing: {
+        strategy: 'smart',                       // 'ordered' | 'cost' | 'latency' | 'balanced' | 'smart'
+        autoClassify: true,                      // Auto-detect taskType (defaults to true under 'smart')
+        // pool: ['cheap', 'standard', 'reasoning', 'vision', 'longctx_cheap', 'structured'],
+
+        // Optional: explicit per-task model overrides (omit to auto-match by capabilities & cost)
+        tasks: {
+          simple_qa: { models: ['cheap'], strategy: 'cost' },
+          complex_reasoning: { models: ['reasoning'] },
+          image_analysis: { models: ['vision'] },
+          kb_summary: { models: ['longctx_cheap'], minContextWindow: 64000 },
+          data_extraction: { models: ['structured'] },
+        },
+
+        // Optional: auto-classification thresholds
+        simpleMaxTokens: 300,
+        complexMinTokens: 1200,
+        kbSummaryMinTokens: 600,
+        longContextMinWindow: 32768,
+
+        // Budget near-limit policy (tracks both daily quota and per-task cost cap)
+        budget: {
+          enabled: true,
+          warningThresholdRatio: 0.8,            // Trigger when utilization >= 80%
+          action: 'downgrade_and_warn',          // 'downgrade' | 'warn' | 'downgrade_and_warn' | 'block'
+          downgradeModels: ['cheap'],            // Optional: explicit downgrade chain (defaults to cheapest compatible model)
+          allowDowngradeOnExplicitModel: false,  // Whether to downgrade even when caller explicitly specifies `model`
+        },
+      },
+
+      models: {
+        cheap: {
+          provider: 'openai-compatible',
+          baseURL: 'https://api.deepseek.com/v1',
+          model: 'deepseek-chat',
+          version: '2025-05',                    // Model version for cache isolation (falls back to `model`)
+          apiKey: process.env.DEEPSEEK_API_KEY,
+          contextWindow: 64000,
+          pricing: { inputPerMillion: 0.27, outputPerMillion: 1.1, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, tier: 'economy' },
+        },
+        reasoning: {
+          provider: 'openai-compatible',
+          baseURL: 'https://api.deepseek.com/v1',
+          model: 'deepseek-reasoner',
+          version: '2025-05',
+          apiKey: process.env.DEEPSEEK_API_KEY,
+          contextWindow: 64000,
+          pricing: { inputPerMillion: 0.55, outputPerMillion: 2.19, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, reasoning: 'high', tier: 'reasoning' },
+        },
+        vision: {
+          provider: 'openai-compatible',
+          baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-vl-max',
+          version: '2025-04',
+          apiKey: process.env.DASHSCOPE_API_KEY,
+          contextWindow: 32000,
+          pricing: { inputPerMillion: 1.6, outputPerMillion: 4.0, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: true, tier: 'standard' },
+        },
+        longctx_cheap: {
+          provider: 'openai-compatible',
+          baseURL: 'https://api.moonshot.cn/v1',
+          model: 'kimi-k2.6',
+          version: '2025-06',
+          apiKey: process.env.MOONSHOT_API_KEY,
+          contextWindow: 128000,
+          pricing: { inputPerMillion: 0.3, outputPerMillion: 0.6, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, longContext: true, tier: 'economy' },
+        },
+        structured: {
+          provider: 'openai-compatible',
+          baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-plus',
+          version: '2025-04',
+          apiKey: process.env.DASHSCOPE_API_KEY,
+          contextWindow: 64000,
+          pricing: { inputPerMillion: 0.8, outputPerMillion: 2.0, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, structuredOutput: 'high', tier: 'standard' },
+        },
+        standard: {
+          provider: 'openai-compatible',
+          baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-plus',
+          version: '2025-04',
+          apiKey: process.env.DASHSCOPE_API_KEY,
+          contextWindow: 64000,
+          pricing: { inputPerMillion: 0.8, outputPerMillion: 2.0, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, tier: 'standard' },
+        },
+      },
     },
-    models: {
-      cheap: { model: 'mini', version: 'v1', pricing: { inputPerMillion: 0.2, outputPerMillion: 0.4, currency: 'USD' }, capabilities: { tier: 'economy' } },
-      reasoning: { model: 'reasoner', version: 'v1', pricing: { inputPerMillion: 5, outputPerMillion: 15, currency: 'USD' }, capabilities: { reasoning: 'high', tier: 'reasoning' } },
-      vision: { model: 'vl', version: 'v1', pricing: { inputPerMillion: 2, outputPerMillion: 4, currency: 'USD' }, capabilities: { multimodal: true } },
-      longctx_cheap: { model: 'long-lite', version: 'v1', contextWindow: 128000, pricing: { inputPerMillion: 0.3, outputPerMillion: 0.6, currency: 'USD' }, capabilities: { longContext: true, tier: 'economy' } },
-      structured: { model: 'struct-pro', version: 'v1', pricing: { inputPerMillion: 1, outputPerMillion: 2, currency: 'USD' }, capabilities: { structuredOutput: 'high' } },
+
+    // 2. Embedding model config (`version` isolates Embedding Cache entries)
+    embedding: {
+      default: 'text-embedding-v3',
+      models: {
+        'text-embedding-v3': {
+          provider: 'dashscope-compatible',
+          baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'text-embedding-v3',
+          version: 'v3',
+          apiKey: process.env.DASHSCOPE_API_KEY,
+        },
+      },
+    },
+
+    // 3. Isolated 3-layer cache (Tenant x Permission x Model Version x KB Version)
+    cache: {
+      enabled: true,
+      store: {
+        driver: 'memory',                        // 'memory' (LRU+TTL) or 'redis' with `client`
+        // driver: 'redis',
+        // prefix: 'flico',
+        // client: redisClient,
+      },
+      response: {
+        enabled: true,
+        ttlMs: 300_000,
+        maxEntries: 1000,
+        maxTemperature: 0.2,
+        cacheToolCalls: false,
+      },
+      semantic: {
+        enabled: true,
+        ttlMs: 300_000,
+        maxEntries: 1000,
+        maxEntriesPerPartition: 200,
+        similarityThreshold: 0.92,
+        maxTemperature: 0.2,
+        // embeddingModel: 'text-embedding-v3',
+        fallbackLocalEmbedding: true,
+      },
+      embedding: {
+        enabled: true,
+        ttlMs: 3_600_000,
+        maxEntries: 10000,
+      },
+    },
+
+    // 4. Global per-task cost and token caps
+    runtime: {
+      maxIterations: 5,
+      maxCostPerTask: 0.5,
+      maxTokensPerTask: 50000,
+      taskBudgetWarningRatio: 0.8,
+      taskBudgetNearLimitAction: 'downgrade_and_warn',
+    },
+
+    // 5. Optional tenant / key / Agent quota & per-task cap overrides
+    quota: {
+      enabled: true,
+      budgetMode: 'hard',                        // 'soft' | 'hard'
+      default: {
+        dailyCost: 20,
+        dailyTokens: 1_000_000,
+        maxCostPerTask: 0.5,
+      },
+      scopes: {
+        'tenant-vip': { dailyCost: 200, maxCostPerTask: 2.0 },
+      },
+      agents: {
+        'deep-analyst': { maxCostPerTask: 1.5 },
+      },
     },
   },
-  cache: {
-    enabled: true,
-    store: { driver: 'memory' }, // or { driver: 'redis', client }
-    response: { enabled: true, ttlMs: 300000 },
-    semantic: { enabled: true, ttlMs: 300000, similarityThreshold: 0.92 },
-    embedding: { enabled: true, ttlMs: 3600000 },
-  },
-  runtime: {
-    maxCostPerTask: 0.5,
-    maxTokensPerTask: 50000,
-  },
-}
+};
 ```
 
 ### Built-in Frontend Agent Studio (`/view/ai-studio`)

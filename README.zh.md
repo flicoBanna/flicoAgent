@@ -323,35 +323,182 @@ export default {
 - **单次任务成本上限**：支持在 `ai.runtime.maxCostPerTask` / `maxTokensPerTask`、`ai.quota`、`defineAgent()` 与请求参数 `maxCost` / `maxTokens` 中分层声明（取最严格值，请求仅可收紧不可放宽）；每轮调用前校验预算并动态裁剪 `maxTokens`，跨多轮迭代、审批恢复与委派子运行树共享累计消耗，超限时立即拦截并返回 HTTP `429`（`TASK_COST_LIMIT_EXCEEDED`）。
 
 ```js
-// config/config.local.js 关键配置片段
-ai: {
-  llm: {
-    default: 'standard',
-    fallbacks: ['cheap', 'reasoning', 'vision', 'longctx_cheap', 'structured'],
-    routing: {
-      strategy: 'smart',
-      budget: { enabled: true, warningThresholdRatio: 0.8, action: 'downgrade_and_warn' },
+// config/config.local.js 完整配置示例（也可用于 config.default.js / serverStart({ ai }) / AppModule.register({ ai })）
+module.exports = {
+  ai: {
+    // 1. 模型池、能力声明、单价、版本与智能路由
+    llm: {
+      default: 'standard',
+      fallbacks: ['cheap', 'reasoning', 'vision', 'longctx_cheap', 'structured'],
+
+      routing: {
+        strategy: 'smart',                       // 'ordered' | 'cost' | 'latency' | 'balanced' | 'smart'
+        autoClassify: true,                      // 自动识别任务类型（默认 smart 策略下为 true）
+        // pool: ['cheap', 'standard', 'reasoning', 'vision', 'longctx_cheap', 'structured'], // 可选：限制候选池
+
+        // 可选：按任务类型显式覆盖优先模型（不填则按能力+成本自动匹配）
+        tasks: {
+          simple_qa: { models: ['cheap'], strategy: 'cost' },
+          complex_reasoning: { models: ['reasoning'] },
+          image_analysis: { models: ['vision'] },
+          kb_summary: { models: ['longctx_cheap'], minContextWindow: 64000 },
+          data_extraction: { models: ['structured'] },
+        },
+
+        // 可选：自动分类阈值调优
+        simpleMaxTokens: 300,
+        complexMinTokens: 1200,
+        kbSummaryMinTokens: 600,
+        longContextMinWindow: 32768,
+
+        // 预算接近上限策略（联动日配额与单次任务成本上限）
+        budget: {
+          enabled: true,
+          warningThresholdRatio: 0.8,            // 预算使用率 >= 80% 触发
+          action: 'downgrade_and_warn',          // 'downgrade' | 'warn' | 'downgrade_and_warn' | 'block'
+          downgradeModels: ['cheap'],            // 可选：降级目标模型（缺省自动选最低成本兼容模型）
+          allowDowngradeOnExplicitModel: false,  // 调用方显式指定 model 时是否强制降级
+        },
+      },
+
+      models: {
+        cheap: {
+          provider: 'openai-compatible',
+          baseURL: 'https://api.deepseek.com/v1',
+          model: 'deepseek-chat',
+          version: '2025-05',                    // 模型版本（用于缓存隔离，缺省回退至 model）
+          apiKey: process.env.DEEPSEEK_API_KEY,
+          contextWindow: 64000,
+          pricing: { inputPerMillion: 0.27, outputPerMillion: 1.1, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, tier: 'economy' },
+        },
+        reasoning: {
+          provider: 'openai-compatible',
+          baseURL: 'https://api.deepseek.com/v1',
+          model: 'deepseek-reasoner',
+          version: '2025-05',
+          apiKey: process.env.DEEPSEEK_API_KEY,
+          contextWindow: 64000,
+          pricing: { inputPerMillion: 0.55, outputPerMillion: 2.19, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, reasoning: 'high', tier: 'reasoning' },
+        },
+        vision: {
+          provider: 'openai-compatible',
+          baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-vl-max',
+          version: '2025-04',
+          apiKey: process.env.DASHSCOPE_API_KEY,
+          contextWindow: 32000,
+          pricing: { inputPerMillion: 1.6, outputPerMillion: 4.0, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: true, tier: 'standard' },
+        },
+        longctx_cheap: {
+          provider: 'openai-compatible',
+          baseURL: 'https://api.moonshot.cn/v1',
+          model: 'kimi-k2.6',
+          version: '2025-06',
+          apiKey: process.env.MOONSHOT_API_KEY,
+          contextWindow: 128000,
+          pricing: { inputPerMillion: 0.3, outputPerMillion: 0.6, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, longContext: true, tier: 'economy' },
+        },
+        structured: {
+          provider: 'openai-compatible',
+          baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-plus',
+          version: '2025-04',
+          apiKey: process.env.DASHSCOPE_API_KEY,
+          contextWindow: 64000,
+          pricing: { inputPerMillion: 0.8, outputPerMillion: 2.0, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, structuredOutput: 'high', tier: 'standard' },
+        },
+        standard: {
+          provider: 'openai-compatible',
+          baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'qwen-plus',
+          version: '2025-04',
+          apiKey: process.env.DASHSCOPE_API_KEY,
+          contextWindow: 64000,
+          pricing: { inputPerMillion: 0.8, outputPerMillion: 2.0, currency: 'USD' },
+          capabilities: { toolCalling: true, multimodal: false, tier: 'standard' },
+        },
+      },
     },
-    models: {
-      cheap: { model: 'mini', version: 'v1', pricing: { inputPerMillion: 0.2, outputPerMillion: 0.4, currency: 'USD' }, capabilities: { tier: 'economy' } },
-      reasoning: { model: 'reasoner', version: 'v1', pricing: { inputPerMillion: 5, outputPerMillion: 15, currency: 'USD' }, capabilities: { reasoning: 'high', tier: 'reasoning' } },
-      vision: { model: 'vl', version: 'v1', pricing: { inputPerMillion: 2, outputPerMillion: 4, currency: 'USD' }, capabilities: { multimodal: true } },
-      longctx_cheap: { model: 'long-lite', version: 'v1', contextWindow: 128000, pricing: { inputPerMillion: 0.3, outputPerMillion: 0.6, currency: 'USD' }, capabilities: { longContext: true, tier: 'economy' } },
-      structured: { model: 'struct-pro', version: 'v1', pricing: { inputPerMillion: 1, outputPerMillion: 2, currency: 'USD' }, capabilities: { structuredOutput: 'high' } },
+
+    // 2. Embedding 模型配置（声明 version 可与 Embedding 缓存联动隔离）
+    embedding: {
+      default: 'text-embedding-v3',
+      models: {
+        'text-embedding-v3': {
+          provider: 'dashscope-compatible',
+          baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          model: 'text-embedding-v3',
+          version: 'v3',
+          apiKey: process.env.DASHSCOPE_API_KEY,
+        },
+      },
+    },
+
+    // 3. 三层缓存配置（自动按 租户 × 权限 × 模型版本 × 知识库版本 隔离）
+    cache: {
+      enabled: true,
+      store: {
+        driver: 'memory',                        // 单机 'memory'（LRU+TTL）；多副本可改为 'redis' 并传入 client
+        // driver: 'redis',
+        // prefix: 'flico',
+        // client: redisClient,
+      },
+      response: {
+        enabled: true,
+        ttlMs: 300_000,                          // 5 分钟
+        maxEntries: 1000,
+        maxTemperature: 0.2,                     // 仅缓存低温度确定性请求
+        cacheToolCalls: false,                   // 默认不缓存包含 tool_calls 的规划响应
+      },
+      semantic: {
+        enabled: true,
+        ttlMs: 300_000,
+        maxEntries: 1000,
+        maxEntriesPerPartition: 200,             // 单隔离分区最大条目数
+        similarityThreshold: 0.92,               // 余弦相似度命中阈值
+        maxTemperature: 0.2,
+        // embeddingModel: 'text-embedding-v3',  // 缺省复用 ai.embedding.default
+        fallbackLocalEmbedding: true,            // 未配置外部 Embedding 时自动回退本地 N-gram 向量
+      },
+      embedding: {
+        enabled: true,
+        ttlMs: 3_600_000,                        // 1 小时
+        maxEntries: 10000,
+      },
+    },
+
+    // 4. 单次任务成本上限（全局默认）
+    runtime: {
+      maxIterations: 5,
+      maxCostPerTask: 0.5,                       // 单次运行/对话最大费用（货币与模型 pricing 一致）
+      maxTokensPerTask: 50000,                   // 可选：单次任务最大 Token 上限
+      taskBudgetWarningRatio: 0.8,               // 达到 80% 时触发降级或预警
+      taskBudgetNearLimitAction: 'downgrade_and_warn',
+    },
+
+    // 5. 租户 / 密钥 / Agent 级日配额与单次任务上限覆盖（可选）
+    quota: {
+      enabled: true,
+      budgetMode: 'hard',                        // 'soft' | 'hard'
+      default: {
+        dailyCost: 20,
+        dailyTokens: 1_000_000,
+        maxCostPerTask: 0.5,
+      },
+      scopes: {
+        'tenant-vip': { dailyCost: 200, maxCostPerTask: 2.0 },
+      },
+      agents: {
+        'deep-analyst': { maxCostPerTask: 1.5 },
+      },
     },
   },
-  cache: {
-    enabled: true,
-    store: { driver: 'memory' }, // 多副本可改为 { driver: 'redis', client }
-    response: { enabled: true, ttlMs: 300000 },
-    semantic: { enabled: true, ttlMs: 300000, similarityThreshold: 0.92 },
-    embedding: { enabled: true, ttlMs: 3600000 },
-  },
-  runtime: {
-    maxCostPerTask: 0.5,
-    maxTokensPerTask: 50000,
-  },
-}
+};
 ```
 
 ### 内置前端 Agent Studio 工作台（`/view/ai-studio`）

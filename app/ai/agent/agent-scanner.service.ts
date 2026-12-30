@@ -31,6 +31,23 @@ interface AgentModule {
  * @param value 待校验的任意值
  * @returns 是否符合 AgentDefinition
  */
+const VALID_ROUTING_TASK_TYPES = new Set([
+  'simple_qa',
+  'complex_reasoning',
+  'image_analysis',
+  'kb_summary',
+  'data_extraction',
+  'general',
+]);
+
+function isPositiveFiniteNumber(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function isPositiveSafeInt(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 function isAgentDefinition(value: unknown): value is AgentDefinition {
   // 排除 null、函数与基础类型；具体字段继续在下方检查。
   if (value === null || typeof value !== 'object') {
@@ -71,7 +88,12 @@ function isAgentDefinition(value: unknown): value is AgentDefinition {
     && (agent.ragFilter === undefined || isValidRagFilter(agent.ragFilter))
     && (agent.mode === undefined || isAgentLoopMode(agent.mode))
     && (agent.maxReflectionRevisions === undefined
-      || (Number.isSafeInteger(agent.maxReflectionRevisions) && agent.maxReflectionRevisions >= 0));
+      || (Number.isSafeInteger(agent.maxReflectionRevisions) && agent.maxReflectionRevisions >= 0))
+    && (agent.taskType === undefined || VALID_ROUTING_TASK_TYPES.has(agent.taskType))
+    && (agent.maxCostPerTask === undefined || isPositiveFiniteNumber(agent.maxCostPerTask))
+    && (agent.maxCostPerRun === undefined || isPositiveFiniteNumber(agent.maxCostPerRun))
+    && (agent.maxTokensPerTask === undefined || isPositiveSafeInt(agent.maxTokensPerTask))
+    && (agent.maxTokensPerRun === undefined || isPositiveSafeInt(agent.maxTokensPerRun));
 }
 
 /**

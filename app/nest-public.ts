@@ -183,8 +183,23 @@ export type {
   LlmModelPricing,
   LlmOptions,
   LlmModelOptions,
+  LlmRoutingOptions,
+  LlmTaskRouteOptions,
+  LlmBudgetRoutingOptions,
+  ModelCapabilityLevel,
+  ModelCostTier,
+  RoutingStrategy,
+  RoutingTaskType,
+  BudgetNearLimitAction,
   EmbeddingOptions,
   EmbeddingModelOptions,
+  AiCacheOptions,
+  AiCacheStoreOptions,
+  CacheStoreDriver,
+  CacheLayerOptions,
+  ResponseCacheOptions,
+  SemanticCacheOptions,
+  EmbeddingCacheOptions,
   AiStoreOptions,
   TraceStoreOptions,
   TraceStoreDriver,
@@ -562,3 +577,47 @@ export {
   validateContentPart,
   validateUserContent,
 } from './ai/runtime/internal/multimodal';
+export {
+  BudgetNearLimitException,
+  classifyTaskType,
+  orderModels,
+  resolveRoutingDecision,
+  type ModelRoutingOptions,
+  type RoutingBudgetContext,
+  type RoutingEvaluationResult,
+} from './ai/runtime/internal/model-routing';
+export {
+  TaskCostBudgetTracker,
+  TaskCostLimitExceededError,
+  resolveTaskCostBudgetConfig,
+  type ResolvedTaskCostBudgetConfig,
+  type TaskCostEvaluation,
+  type TaskCostLimitErrorDetails,
+} from './ai/runtime/internal/task-cost-budget';
+export {
+  AiCacheService,
+  computeLocalSemanticEmbedding,
+} from './ai/cache/ai-cache.service';
+export { CacheModule } from './ai/cache/cache.module';
+export { InMemoryCacheStore, RedisCacheStore } from './ai/cache/cache-store';
+export {
+  AI_CACHE_STORE,
+  type CacheBackendStore,
+  type CachedModelResponse,
+  type CacheEntryEnvelope,
+  type CacheInvalidateFilter,
+  type CacheIsolationInput,
+  type ResponseCacheLookupInput,
+  type ResponseCacheLookupResult,
+  type ResponseCacheStoreInput,
+} from './ai/cache/cache.interface';
+export {
+  buildCacheIsolationContext,
+  canonicalJson,
+  canonicalizeValue,
+  computePermissionFingerprint,
+  resolveModelVersion,
+} from './ai/cache/isolation';
+export { resolveCacheConfig, type ResolvedCacheConfig } from './ai/cache/load-cache-config';
+export { resolveEmbeddingModelInfo, type ResolvedEmbeddingModelInfo } from './ai/rag/internal/load-embedding-config';
+export { cosineSimilarity } from './ai/store/vector-similarity';

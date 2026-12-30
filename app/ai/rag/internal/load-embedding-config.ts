@@ -12,6 +12,8 @@ interface EmbeddingModelConfig {
   baseURL?: string;
   /** 上游模型名称（例如 'text-embedding-v3' 等） */
   model?: string;
+  /** 模型版本标识（用于 Embedding 缓存隔离） */
+  version?: string;
   /** 模型授权 API Key */
   apiKey?: string;
   /** 批量处理大小，默认 16 */
@@ -34,8 +36,49 @@ interface EmbeddingConfig {
   provider?: string;
   baseURL?: string;
   model?: string;
+  version?: string;
   apiKey?: string;
   use?: EmbeddingProvider | (new (config: EmbeddingModelConfig) => EmbeddingProvider);
+}
+
+export interface ResolvedEmbeddingModelInfo {
+  modelKey: string;
+  modelId: string;
+  version: string;
+}
+
+export function resolveEmbeddingModelInfo(
+  configService: Pick<ConfigService, 'get'> | undefined,
+  modelName?: string,
+): ResolvedEmbeddingModelInfo {
+  const embedding = configService?.get<AiConfig>('ai')?.embedding
+    ?? configService?.get<EmbeddingConfig>('ai.embedding');
+  if (!embedding) {
+    const key = modelName?.trim() || 'default';
+    return { modelKey: key, modelId: key, version: `${key}@${key}` };
+  }
+  let resolvedKey = modelName?.trim() || embedding.default?.trim();
+  let modelConfig: EmbeddingModelConfig | undefined;
+  if (embedding.models && resolvedKey && embedding.models[resolvedKey]) {
+    modelConfig = embedding.models[resolvedKey];
+  } else if (embedding.baseURL || embedding.model || embedding.provider || embedding.use) {
+    modelConfig = embedding as EmbeddingModelConfig;
+    resolvedKey ??= embedding.model?.trim() || 'default';
+  } else if (embedding.models) {
+    const firstKey = Object.keys(embedding.models)[0];
+    if (firstKey) {
+      resolvedKey = firstKey;
+      modelConfig = embedding.models[firstKey];
+    }
+  }
+  const key = resolvedKey || 'default';
+  const modelId = modelConfig?.model?.trim() || key;
+  const ver = modelConfig?.version?.trim() || modelId;
+  return {
+    modelKey: key,
+    modelId,
+    version: `${key}@${ver}`,
+  };
 }
 
 /**

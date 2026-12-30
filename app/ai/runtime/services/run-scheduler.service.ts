@@ -8,7 +8,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import type { AiRuntimeJobsOptions } from '../../../config/bootstrap-options';
+import type { AiRuntimeJobsOptions, RoutingTaskType } from '../../../config/bootstrap-options';
 import { ConfigService } from '../../../config/config.service';
 import type { AgentRunAccess } from '../../contracts';
 import {
@@ -39,6 +39,12 @@ export interface EnqueueRunJobInput {
   checkpointId?: string;
   threadEnabled?: boolean;
   access?: AgentRunAccess;
+  runOptions?: {
+    taskType?: RoutingTaskType;
+    maxCost?: number;
+    maxTokens?: number;
+    cacheBypass?: boolean;
+  };
   approved?: boolean;
   approvalId?: string;
 }
@@ -189,6 +195,7 @@ export class RunSchedulerService implements OnModuleInit, OnModuleDestroy {
       ...(input.checkpointId !== undefined ? { checkpointId: input.checkpointId } : {}),
       ...(input.threadEnabled !== undefined ? { threadEnabled: input.threadEnabled } : {}),
       ...(input.access ? { access: structuredClone(input.access) } : {}),
+      ...(input.runOptions ? { runOptions: structuredClone(input.runOptions) } : {}),
       ...(input.approved !== undefined ? { approved: input.approved } : {}),
       ...(input.approvalId ? { approvalId: input.approvalId } : {}),
       status: 'queued',

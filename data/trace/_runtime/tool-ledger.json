@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "records": {
+    "bcbd63a5-b942-4ee0-a0c5-c8cdca9b3758:iter-1:idx-0:gate-op:4e090f7659de8ce1": {
+      "idempotencyKey": "bcbd63a5-b942-4ee0-a0c5-c8cdca9b3758:iter-1:idx-0:gate-op:4e090f7659de8ce1",
+      "runId": "bcbd63a5-b942-4ee0-a0c5-c8cdca9b3758",
+      "toolCallId": "tc-cross",
+      "capabilityKind": "skill",
+      "capabilityName": "gate-op",
+      "inputHash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "sideEffect": true,
+      "retryable": false,
+      "status": "succeeded",
+      "attempts": 1,
+      "startedAt": "2026-12-30T03:40:49.525Z",
+      "updatedAt": "2026-12-30T03:40:49.533Z",
+      "result": {
+        "type": "skill",
+        "name": "gate-op",
+        "idempotencyKey": "bcbd63a5-b942-4ee0-a0c5-c8cdca9b3758:iter-1:idx-0:gate-op:4e090f7659de8ce1",
+        "output": {
+          "ok": true
+        }
+      },
+      "completedAt": "2026-12-30T03:40:49.533Z"
+    },
+    "aec5c41b-c4db-4acf-b573-8ce442fd14c8:iter-1:idx-0:gate-op:4e090f7659de8ce1": {
+      "idempotencyKey": "aec5c41b-c4db-4acf-b573-8ce442fd14c8:iter-1:idx-0:gate-op:4e090f7659de8ce1",
+      "runId": "aec5c41b-c4db-4acf-b573-8ce442fd14c8",
+      "toolCallId": "tc-cross",
+      "capabilityKind": "skill",
+      "capabilityName": "gate-op",
+      "inputHash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "sideEffect": true,
+      "retryable": false,
+      "status": "succeeded",
+      "attempts": 1,
+      "startedAt": "2026-12-30T03:49:08.702Z",
+      "updatedAt": "2026-12-30T03:49:08.708Z",
+      "result": {
+        "type": "skill",
+        "name": "gate-op",
+        "idempotencyKey": "aec5c41b-c4db-4acf-b573-8ce442fd14c8:iter-1:idx-0:gate-op:4e090f7659de8ce1",
+        "output": {
+          "ok": true
+        }
+      },
+      "completedAt": "2026-12-30T03:49:08.708Z"
+    },
+    "23f80347-2217-470c-8483-7ea92c83c6bd:iter-1:idx-0:gate-op:4e090f7659de8ce1": {
+      "idempotencyKey": "23f80347-2217-470c-8483-7ea92c83c6bd:iter-1:idx-0:gate-op:4e090f7659de8ce1",
+      "runId": "23f80347-2217-470c-8483-7ea92c83c6bd",
+      "toolCallId": "tc-cross",
+      "capabilityKind": "skill",
+      "capabilityName": "gate-op",
+      "inputHash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "sideEffect": true,
+      "retryable": false,
+      "status": "succeeded",
+      "attempts": 1,
+      "startedAt": "2026-12-30T04:09:29.874Z",
+      "updatedAt": "2026-12-30T04:09:29.896Z",
+      "result": {
+        "type": "skill",
+        "name": "gate-op",
+        "idempotencyKey": "23f80347-2217-470c-8483-7ea92c83c6bd:iter-1:idx-0:gate-op:4e090f7659de8ce1",
+        "output": {
+          "ok": true
+        }
+      },
+      "completedAt": "2026-12-30T04:09:29.896Z"
+    },
+    "9435ae3a-d553-4905-af35-dea777217bbe:iter-1:idx-0:gate-op:4e090f7659de8ce1": {
+      "idempotencyKey": "9435ae3a-d553-4905-af35-dea777217bbe:iter-1:idx-0:gate-op:4e090f7659de8ce1",
+      "runId": "9435ae3a-d553-4905-af35-dea777217bbe",
+      "toolCallId": "tc-cross",
+      "capabilityKind": "skill",
+      "capabilityName": "gate-op",
+      "inputHash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "sideEffect": true,
+      "retryable": false,
+      "status": "succeeded",
+      "attempts": 1,
+      "startedAt": "2026-12-30T04:11:14.780Z",
+      "updatedAt": "2026-12-30T04:11:14.797Z",
+      "result": {
+        "type": "skill",
+        "name": "gate-op",
+        "idempotencyKey": "9435ae3a-d553-4905-af35-dea777217bbe:iter-1:idx-0:gate-op:4e090f7659de8ce1",
+        "output": {
+          "ok": true
+        }
+      },
+      "completedAt": "2026-12-30T04:11:14.797Z"
+    }
+  }
+}

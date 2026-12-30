@@ -1,9 +1,10 @@
 import { RebuildJobs, type InternalRebuildJob } from './internal/rebuild-jobs';
-import { ForbiddenException, Inject, Injectable } from '@nestjs/common';
+import { ForbiddenException, Inject, Injectable, Optional } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import type { EmbeddingProvider } from '../contracts';
+import type { AgentRunAccess, EmbeddingProvider } from '../contracts';
 import { ConfigService } from '../../config/config.service';
+import { AiCacheService } from '../cache/ai-cache.service';
 import { VECTOR_STORE, wikiOwner } from '../store/store.interface';
 import type {
   IndexedChunk,
@@ -55,6 +56,8 @@ export interface RetrieveOptions {
   filter?: RagFilter | readonly (RagFilter | undefined | null)[];
   /** 调用方隔离作用域（用于 ai.rag.acl.enforceScope 强制过滤） */
   scope?: string;
+  /** 可选完整调用方访问上下文（供 Embedding 缓存权限维度隔离使用） */
+  access?: AgentRunAccess;
   /** 是否应用全局 ai.rag.acl 策略，默认 true */
   enforceAcl?: boolean;
   /** 可选取消信号（透传至外部 HTTP Reranker） */
@@ -361,6 +364,8 @@ export class RetrieverService {
   private readonly writeCoordinator: RagWriteCoordinator;
   private readonly rebuildJobs: RebuildJobs;
   private readonly scheduled = new Set<string>();
+  private readonly kbVersionCache = new Map<string, string>();
+  private kbMutationSeq = 0;
   private recoveryTimer?: NodeJS.Timeout;
   private stopped = false;
   private warnedUnsafeReplaceFallback = false;
@@ -369,6 +374,7 @@ export class RetrieverService {
     @Inject(VECTOR_STORE) private readonly vectorStore: VectorStore,
     private readonly configService: ConfigService,
     @Inject(RAG_SOURCE) private readonly source: RagSource = directoryRagSource(resolveRagFixturesPath(configService)),
+    @Optional() private readonly cacheService?: AiCacheService,
   ) {
     const ragOptions = resolveRagOptions(configService);
     this.rebuildJobs = new RebuildJobs(vectorStore, source.key,
@@ -725,8 +731,15 @@ export class RetrieverService {
         },
       );
 
-      const embedder = resolveEmbedder(this.configService);
-      const embeddings = await embedder.embed(chunks.map(chunk => chunk.text));
+      const embeddings = await this.embedTexts(
+        chunks.map(chunk => chunk.text),
+        {
+          root,
+          scope: options?.scope,
+          access: options?.access,
+          filter: effectiveFilters,
+        },
+      );
       const expectedDimensions = embeddings[0]?.length;
       if (embeddings.length !== chunks.length || Array.from(embeddings).some(
         embedding => !isEmbedding(embedding) || embedding.length !== expectedDimensions,
@@ -1248,6 +1261,9 @@ export class RetrieverService {
       const updatedChunks = updates.length > 0
         ? await this.writeCoordinator.withDocumentCommitBarrier(root, () => this.vectorStore.updateChunksMeta!(root, updates))
         : 0;
+      if (updatedChunks > 0) {
+        this.bumpKnowledgeBaseVersion(root);
+      }
 
       return { updatedChunks, chunks: results };
     });
@@ -1448,6 +1464,9 @@ export class RetrieverService {
         : (updates.length > 0
           ? await this.writeCoordinator.withDocumentCommitBarrier(root, () => this.vectorStore.updateChunksMeta!(root, updates))
           : 0);
+      if (updatedChunks > 0) {
+        this.bumpKnowledgeBaseVersion(root);
+      }
 
       return {
         dryRun,
@@ -1502,6 +1521,69 @@ export class RetrieverService {
     return new Map([...hashes].map(([id, hash]) => [id, hash.digest('hex')]));
   }
 
+  /**
+   * 获取当前知识库索引的确定性版本指纹（供响应/语义/Embedding 缓存按知识库版本强隔离）。
+   * 每次文档入库、删除、全量重建或元数据/标签变更后均会自动递增并刷新指纹。
+   */
+  async getKnowledgeBaseVersion(dir?: string): Promise<string> {
+    const root = this.sourceKey(dir);
+    const cached = this.kbVersionCache.get(root);
+    if (cached) {
+      return cached;
+    }
+    const rev = revisions.get(this.vectorStore)?.get(root) ?? 0;
+    const hash = createHash('sha256');
+    hash.update(`root:${root}|rev:${rev}|seq:${this.kbMutationSeq}`);
+    if (this.vectorStore.listChunks) {
+      const versions = await this.documentVersions(root);
+      const sorted = [...versions.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      for (const [docId, digest] of sorted) {
+        hash.update(`|${docId}=${digest}`);
+      }
+    } else if (this.vectorStore.documents) {
+      const docs = await this.vectorStore.documents(root);
+      const sorted = [...docs].sort((a, b) => a.docId.localeCompare(b.docId));
+      for (const doc of sorted) {
+        hash.update(`|${doc.docId}:${doc.chunks}`);
+      }
+    }
+    const version = `kb:${hash.digest('hex').slice(0, 24)}`;
+    this.kbVersionCache.set(root, version);
+    return version;
+  }
+
+  private bumpKnowledgeBaseVersion(root: string): void {
+    this.kbMutationSeq++;
+    this.kbVersionCache.delete(root);
+  }
+
+  private async embedTexts(
+    texts: string[],
+    context?: {
+      root?: string;
+      scope?: string;
+      access?: AgentRunAccess;
+      filter?: RagFilter | readonly (RagFilter | undefined | null)[];
+      modelName?: string;
+      embedder?: EmbeddingProvider;
+    },
+  ): Promise<number[][]> {
+    const embedder = context?.embedder ?? resolveEmbedder(this.configService, context?.modelName);
+    if (!this.cacheService?.isEmbeddingCacheEnabled()) {
+      return embedder.embed(texts);
+    }
+    const targetDir = context?.root && context.root !== this.source.key ? context.root : undefined;
+    const kbVersion = await this.getKnowledgeBaseVersion(targetDir);
+    const { vectors } = await this.cacheService.embedWithCache(texts, embedder, {
+      scope: context?.scope ?? context?.access?.scope,
+      access: context?.access,
+      permissions: context?.filter ? { ragFilter: context.filter } : undefined,
+      modelKey: context?.modelName,
+      kbVersion,
+    });
+    return vectors;
+  }
+
   // 单文档提交与快照校验、发布共用存储锁。扫描和向量化不占用此锁。
   private withIndexLock<T>(root: string, operation: () => Promise<T>): Promise<T> {
     const docId = '__flico_index_commit__';
@@ -1512,6 +1594,7 @@ export class RetrieverService {
         counters.set(root, (counters.get(root) ?? 0) + 1);
         revisions.set(this.vectorStore, counters);
       }
+      this.bumpKnowledgeBaseVersion(root);
       return result;
     };
     if (typeof this.vectorStore.withDocumentLock === 'function') {
@@ -1607,7 +1690,12 @@ export class RetrieverService {
     }
     const storeFilter = effectiveFilters.length > 0 ? effectiveFilters : undefined;
 
-    const [embedding] = await resolveEmbedder(this.configService).embed([query]);
+    const [embedding] = await this.embedTexts([query], {
+      root: root ?? this.source.key,
+      scope: options?.scope,
+      access: options?.access,
+      filter: effectiveFilters,
+    });
     if (!isEmbedding(embedding)) return { hits: [] };
 
     const candidateLimit = rerank.enabled
@@ -1851,7 +1939,10 @@ export class RetrieverService {
         );
 
         embedder ??= resolveEmbedder(this.configService);
-        const embeddings = await embedder.embed(chunks.map(chunk => chunk.text));
+        const embeddings = await this.embedTexts(
+          chunks.map(chunk => chunk.text),
+          { root, embedder },
+        );
         const expectedDimensions = dimensions ?? embeddings[0]?.length;
         if (embeddings.length !== chunks.length || Array.from(embeddings).some(
           embedding => !isEmbedding(embedding) || embedding.length !== expectedDimensions,
@@ -1920,7 +2011,10 @@ export class RetrieverService {
         embedder ??= resolveEmbedder(this.configService);
         for (let start = 0; start < built.sections.length; start += 32) {
           const batch = built.sections.slice(start, start + 32);
-          const vectors = await embedder.embed(batch.map(wikiEmbeddingText));
+          const vectors = await this.embedTexts(
+            batch.map(wikiEmbeddingText),
+            { root, embedder },
+          );
           dimensions ??= vectors[0]?.length;
           if (vectors.length !== batch.length || Array.from(vectors).some(
             vector => !isEmbedding(vector) || vector.length !== dimensions,

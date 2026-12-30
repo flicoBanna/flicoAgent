@@ -36,12 +36,16 @@ export function sanitizeQuotaLimits(raw?: QuotaLimits | null): QuotaLimits {
   const rpm = positiveInt(raw.rpm);
   const dailyTokens = positiveInt(raw.dailyTokens);
   const dailyCost = positiveNumber(raw.dailyCost);
+  const maxCostPerTask = positiveNumber(raw.maxCostPerTask ?? raw.maxCostPerRun);
+  const maxTokensPerTask = positiveInt(raw.maxTokensPerTask ?? raw.maxTokensPerRun);
   const budgetMode = raw.budgetMode === 'hard' || raw.budgetMode === 'soft' ? raw.budgetMode : undefined;
   return {
     ...(qps !== undefined ? { qps } : {}),
     ...(rpm !== undefined ? { rpm } : {}),
     ...(dailyTokens !== undefined ? { dailyTokens } : {}),
     ...(dailyCost !== undefined ? { dailyCost } : {}),
+    ...(maxCostPerTask !== undefined ? { maxCostPerTask } : {}),
+    ...(maxTokensPerTask !== undefined ? { maxTokensPerTask } : {}),
     ...(budgetMode !== undefined ? { budgetMode } : {}),
   };
 }
@@ -51,7 +55,11 @@ export function hasAnyQuotaLimit(limits?: QuotaLimits | null): boolean {
   return limits.qps !== undefined
     || limits.rpm !== undefined
     || limits.dailyTokens !== undefined
-    || limits.dailyCost !== undefined;
+    || limits.dailyCost !== undefined
+    || limits.maxCostPerTask !== undefined
+    || limits.maxCostPerRun !== undefined
+    || limits.maxTokensPerTask !== undefined
+    || limits.maxTokensPerRun !== undefined;
 }
 
 function sanitizeMap(raw?: Record<string, QuotaLimits>): Record<string, QuotaLimits> {

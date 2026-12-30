@@ -1,9 +1,11 @@
 import { Module } from '@nestjs/common';
 import { AgentModule } from '../agent/agent.module';
+import { CacheModule } from '../cache/cache.module';
 import { QuotaModule } from '../governance/quota.module';
 import { GuardrailModule } from '../guardrail/guardrail.module';
 import { MemoryModule } from '../memory/memory.module';
 import { ObservabilityModule } from '../observability/observability.module';
+import { RagModule } from '../rag/rag.module';
 import { SkillModule } from '../skill/skill.module';
 import { StoreModule } from '../store/store.module';
 import { ToolModule } from '../tool/tool.module';
@@ -22,7 +24,7 @@ import { RunSubscriptionService } from './services/run-subscription.service';
  *
  * 【职责】
  * 组装基于 LangChain (Planner) 与 LangGraph (Orchestrator) 的 Agent 生产运行时：
- * 1. 导入各依赖子模块：AgentModule, SkillModule, ToolModule, StoreModule, MemoryModule, GuardrailModule；
+ * 1. 导入各依赖子模块：AgentModule, SkillModule, ToolModule, StoreModule, MemoryModule, GuardrailModule, CacheModule, RagModule；
  * 2. 内部注册运行时生命周期、租约、调度、审批、计费、订阅、钩子注册表与编排服务；
  * 3. 导出 LangGraphOrchestratorService 及拆分后的核心运行时服务。
  */
@@ -36,6 +38,8 @@ import { RunSubscriptionService } from './services/run-subscription.service';
     GuardrailModule,
     QuotaModule,
     ObservabilityModule,
+    CacheModule,
+    RagModule,
   ],
   providers: [
     LlmCircuitBreakerService,

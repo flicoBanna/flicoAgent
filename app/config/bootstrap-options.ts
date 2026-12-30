@@ -55,11 +55,23 @@ export interface LlmModelPricing {
   currency?: string;
 }
 
+export type ModelCapabilityLevel = boolean | 'low' | 'medium' | 'high';
+
+export type ModelCostTier = 'economy' | 'standard' | 'premium' | 'reasoning';
+
 export interface LlmModelCapabilities {
   /** 模型是否支持原生 tool calling（false 时切备自动降级为文本 JSON 工具协议并转换历史 tool 消息） */
   toolCalling?: boolean;
   /** 模型是否支持多模态输入（false 时自动将 image_url/file 降级为文本占位说明） */
   multimodal?: boolean;
+  /** 推理能力等级（用于复杂推理任务智能路由） */
+  reasoning?: ModelCapabilityLevel;
+  /** 结构化输出能力等级（用于数据提取/JSON Schema 任务智能路由） */
+  structuredOutput?: ModelCapabilityLevel;
+  /** 是否支持长上下文（用于知识库摘要等长文档任务路由；也可依据 contextWindow 自动推断） */
+  longContext?: boolean;
+  /** 成本/能力分层标识 */
+  tier?: ModelCostTier;
 }
 
 export interface LlmModelOptions extends LlmGenerationOptions {
@@ -68,6 +80,8 @@ export interface LlmModelOptions extends LlmGenerationOptions {
   provider?: string;
   baseURL?: string;
   model?: string;
+  /** 模型版本标识（用于缓存隔离与版本追溯，缺省回退至 model 或注册名） */
+  version?: string;
   apiKey?: string;
   /** 模型级备用模型注册名链（按顺序切备） */
   fallbacks?: string[];
@@ -77,19 +91,75 @@ export interface LlmModelOptions extends LlmGenerationOptions {
   pricing?: LlmModelPricing;
   /** 模型上下文窗口上限（token），供运行期动态上下文预算与切备重算使用 */
   contextWindow?: number;
-  /** 模型能力声明（用于 fallback 切备时自动降级 tool calling / 多模态） */
+  /** 模型能力声明（用于智能路由与 fallback 切备时自动降级 tool calling / 多模态） */
   capabilities?: LlmModelCapabilities;
   use?: LlmProvider | (new (config: LlmModelOptions) => LlmProvider);
 }
 
-type RoutingStrategy = 'ordered' | 'cost' | 'latency' | 'balanced';
+export type RoutingStrategy = 'ordered' | 'cost' | 'latency' | 'balanced' | 'smart';
+
+export type RoutingTaskType =
+  | 'simple_qa'
+  | 'complex_reasoning'
+  | 'image_analysis'
+  | 'kb_summary'
+  | 'data_extraction'
+  | 'general';
+
+export type BudgetNearLimitAction = 'downgrade' | 'warn' | 'downgrade_and_warn' | 'block';
+
+export interface LlmTaskRouteOptions {
+  /** 该任务类型优先候选模型注册名链 */
+  models?: string[];
+  /** 该任务类型使用的排序策略（未指定时采用任务默认策略） */
+  strategy?: RoutingStrategy;
+  /** 偏好的模型分层 */
+  preferTier?: ModelCostTier;
+  /** 最低上下文窗口要求（如知识库摘要任务） */
+  minContextWindow?: number;
+}
+
+export interface LlmBudgetRoutingOptions {
+  /** 是否启用预算接近上限的自动降级或预警，默认配置了本节点或启用 smart 路由时为 true */
+  enabled?: boolean;
+  /** 触发预算接近上限策略的使用率阈值 (0, 1]，默认 0.8（80%） */
+  warningThresholdRatio?: number;
+  /** 预算接近上限时的业务处理策略：降级、仅提示、降级并提示或直接拦截，默认 'downgrade_and_warn' */
+  action?: BudgetNearLimitAction;
+  /** 降级时优先切换的低成本模型列表（缺省自动从可用模型池按最低成本挑选兼容模型） */
+  downgradeModels?: string[];
+  /** 调用方显式指定 model 时，预算接近上限是否仍允许强制降级，默认 false（仍会输出提示） */
+  allowDowngradeOnExplicitModel?: boolean;
+  /** 自定义提示语模板 */
+  warningMessage?: string;
+}
+
+export interface LlmRoutingOptions {
+  strategy?: RoutingStrategy;
+  byPurpose?: Record<string, RoutingStrategy>;
+  expectedOutputTokens?: number;
+  /** 是否在未显式传入 taskType 时自动识别任务类型，默认在 smart 策略或配置了 tasks 时为 true */
+  autoClassify?: boolean;
+  /** 智能路由候选模型池（缺省优先使用 tasks 声明与全部兼容模型，并附加原主备链兜底） */
+  pool?: string[];
+  /** 仅在当前主备链内重排而不扩展到全模型池，默认 false（smart 策略下可扩展到模型池） */
+  restrictToFallbacks?: boolean;
+  /** 按任务类型定制路由策略与候选模型 */
+  tasks?: Partial<Record<RoutingTaskType, LlmTaskRouteOptions>>;
+  /** 简单问答最大估算输入 Token 阈值，默认 300 */
+  simpleMaxTokens?: number;
+  /** 复杂推理最小估算输入 Token 阈值，默认 1200 */
+  complexMinTokens?: number;
+  /** 知识库摘要触发长上下文判断的最小输入 Token 阈值，默认 600 */
+  kbSummaryMinTokens?: number;
+  /** 判定模型为长上下文模型的最小 contextWindow 阈值，默认 32768 */
+  longContextMinWindow?: number;
+  /** 预算接近上限时的降级与提示策略 */
+  budget?: LlmBudgetRoutingOptions;
+}
 
 export interface LlmOptions extends LlmGenerationOptions {
-  routing?: {
-    strategy?: RoutingStrategy;
-    byPurpose?: Record<string, RoutingStrategy>;
-    expectedOutputTokens?: number;
-  };
+  routing?: LlmRoutingOptions;
   default?: string;
   /** 全局默认备用模型注册名链 */
   fallbacks?: string[];
@@ -104,6 +174,8 @@ export interface EmbeddingModelOptions {
   provider?: string;
   baseURL?: string;
   model?: string;
+  /** Embedding 模型版本标识（用于 Embedding 缓存隔离，缺省回退至 model 或注册名） */
+  version?: string;
   apiKey?: string;
   batchSize?: number;
   maxRetries?: number;
@@ -113,6 +185,67 @@ export interface EmbeddingModelOptions {
 export interface EmbeddingOptions extends EmbeddingModelOptions {
   default?: string;
   models?: Record<string, EmbeddingModelOptions>;
+}
+
+export type CacheStoreDriver = 'memory' | 'redis';
+
+export interface CacheLayerOptions {
+  /** 是否启用当前缓存层 */
+  enabled?: boolean;
+  /** 缓存过期时长（毫秒），默认 300000（5 分钟） */
+  ttlMs?: number;
+  /** 内存模式下最大缓存条目数（LRU 淘汰），默认 1000 */
+  maxEntries?: number;
+}
+
+export interface ResponseCacheOptions extends CacheLayerOptions {
+  /** 允许写入响应缓存的最高采样温度，默认 0.2（避免高随机性请求误命中） */
+  maxTemperature?: number;
+  /** 是否允许缓存包含 tool_calls 的规划响应，默认 false */
+  cacheToolCalls?: boolean;
+}
+
+export interface SemanticCacheOptions extends CacheLayerOptions {
+  /** 语义相似度命中阈值 [0, 1]，默认 0.92 */
+  similarityThreshold?: number;
+  /** 允许写入语义缓存的最高采样温度，默认 0.2 */
+  maxTemperature?: number;
+  /** 单隔离分区最大保留的语义条目数，默认 200 */
+  maxEntriesPerPartition?: number;
+  /** 可选自定义向量化模型注册名（缺省复用 ai.embedding 默认模型） */
+  embeddingModel?: string;
+  /** 可选自定义 EmbeddingProvider（便于测试或定制向量化逻辑） */
+  embedder?: EmbeddingProvider;
+  /** 当未配置外部 ai.embedding 时，是否回退至确定性本地词袋/N-gram 向量，默认 true */
+  fallbackLocalEmbedding?: boolean;
+}
+
+export interface EmbeddingCacheOptions extends CacheLayerOptions {
+  /** 默认 3600000（1 小时） */
+  ttlMs?: number;
+  /** 默认 10000 */
+  maxEntries?: number;
+}
+
+export interface AiCacheStoreOptions {
+  driver?: CacheStoreDriver;
+  prefix?: string;
+  client?: RedisLikeClient;
+}
+
+export interface AiCacheOptions {
+  /** 总开关（若任一子缓存层显式 enabled: true 且总开关未设 false，则自动启用） */
+  enabled?: boolean;
+  /** 默认知识库版本号（可被 RetrieverService 实时计算版本或单次调用覆写） */
+  kbVersion?: string;
+  /** 缓存底层存储后端（memory / redis） */
+  store?: AiCacheStoreOptions;
+  /** 模型响应精确缓存配置 */
+  response?: ResponseCacheOptions;
+  /** 语义相似缓存配置 */
+  semantic?: SemanticCacheOptions;
+  /** Embedding 向量缓存配置 */
+  embedding?: EmbeddingCacheOptions;
 }
 
 export type VectorStoreDriver = 'file' | 'mysql' | 'qdrant';
@@ -371,6 +504,18 @@ export interface AiRuntimeOptions {
   hooks?: RuntimeLifecycleHooks[];
   /** 可插拔 LangGraph 编排扩展映射（键为 AgentDefinition.workflow） */
   graphExtensions?: Record<string, AgentGraphExtension>;
+  /** 全局默认单次任务最大费用上限（超限时立即拦截并终止继续调用模型） */
+  maxCostPerTask?: number;
+  /** maxCostPerTask 的别名 */
+  maxCostPerRun?: number;
+  /** 全局默认单次任务最大 Token 上限 */
+  maxTokensPerTask?: number;
+  /** maxTokensPerTask 的别名 */
+  maxTokensPerRun?: number;
+  /** 单次任务预算接近上限的预警阈值比例 (0, 1]，默认沿用 ai.llm.routing.budget.warningThresholdRatio 或 0.8 */
+  taskBudgetWarningRatio?: number;
+  /** 单次任务预算接近上限的处理策略 */
+  taskBudgetNearLimitAction?: BudgetNearLimitAction;
   delegation?: {
     maxModelCalls?: number;
     maxDepth?: number;
@@ -398,6 +543,14 @@ export interface QuotaLimits {
   dailyTokens?: number;
   /** 每日（UTC 自然日）最大费用预算 */
   dailyCost?: number;
+  /** 单次任务（Run / Chat）最大费用上限 */
+  maxCostPerTask?: number;
+  /** maxCostPerTask 的别名 */
+  maxCostPerRun?: number;
+  /** 单次任务（Run / Chat）最大 Token 上限 */
+  maxTokensPerTask?: number;
+  /** maxTokensPerTask 的别名 */
+  maxTokensPerRun?: number;
   /** 日预算执行语义：'soft'（仅入口准入预检，默认）| 'hard'（原子预留 + 逐次模型调用校验 + 结束结算） */
   budgetMode?: QuotaBudgetMode;
 }
@@ -439,6 +592,7 @@ export interface AiOptions {
   reviewPath?: string;
   llm?: LlmOptions;
   embedding?: EmbeddingOptions;
+  cache?: AiCacheOptions;
   rag?: RagOptions;
   store?: AiStoreOptions;
   memory?: Pick<MemoryStoreOptions, 'path' | 'maxTurns' | 'maxContextTokens' | 'summarization' | 'longTerm' | 'threadEnabled'>;

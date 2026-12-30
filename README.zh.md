@@ -12,7 +12,7 @@ flicoAgent 是一个基于 NestJS 的应用框架内核，提供项目配置、�
 - 基于 `_ENV` 或 `__ENV` 加载环境配置
 - 自动加载业务工程 `dist/modules/**/*.module.js`、`dist/skills/**/*.skill.js` 和 `dist/agents/**/*.agent.js`
 - Vue 3 + Vite 多页面构建及 Nunjucks 页面模板
-- 可配置的 OpenAI 兼容 LLM（支持多模态输入、推理参数、主备模型 Fallback 与熔断）、Agent 结构化输出（`outputSchema`）、Embedding、MCP 协议与反向 MCP Server、RAG/Wiki、Guardrail/PII 脱敏、跨会话长期记忆（User Profile）、OpenTelemetry GenAI 可观测性与 Prometheus 指标
+- 可配置的 OpenAI 兼容 LLM（支持多模态输入、推理参数、任务级智能模型路由与预算降级、主备模型 Fallback 与熔断）、三层四维隔离缓存（模型响应 / 语义 / Embedding 缓存）、单次任务成本上限、Agent 结构化输出（`outputSchema`）、Embedding、MCP 协议与反向 MCP Server、RAG/Wiki、Guardrail/PII 脱敏、跨会话长期记忆（User Profile）、OpenTelemetry GenAI 可观测性与 Prometheus 指标
 - 内置文件、MySQL、Redis 与 Qdrant 持久化存储实现，支持 Cron 定时任务与 HMAC 验签 Webhook 触发 Agent
 - `flico-agent-eval` 离线回归评测，支持 LLM-as-a-Judge 语义打分、并发跑批、多方案 A/B 对比、基线回归 Diff 与 CI 退出码
 
@@ -300,6 +300,59 @@ export default {
 - **全链路护栏与 PII 自动脱敏**：支持在 `ai.guardrail` 中配置 `output`、`toolOutput`、`toolInput` 阶段拦截/打码，以及 `pii` 自动脱敏（手机号、身份证、邮箱、Luhn 校验银行卡、API Key/Bearer/私钥与自定义规则）；开启输出护栏/脱敏时 SSE 流式自动缓冲防泄漏。
 - **模型单价自动算费**：配置 `ai.llm.models.<name>.pricing` 后按实际命中的模型自动折算每步费用（兼容主备模型切换），并在 `RunResult.cost`、`Trace`、`/trace/:runId/usage` 与 `/chat` 返回。
 - **租户限流与日预算配额**：通过 `ai.quota`（支持 `default`/`scopes`/`keys`/`agents` 与 Memory/Redis 计数后端）按 QPS/RPM 与日 Token/费用预算拦截超限请求（HTTP `429` + `Retry-After`），并提供 `GET /api/ai/quota` 查询余量。详见 [输出护栏、PII 脱敏、模型算费与租户配额限流](docs/agent-operations.md#输出护栏pii-脱敏模型算费与租户配额限流)。
+
+### 模型智能路由、三层隔离缓存与单次任务成本上限
+
+> **可选能力（默认关闭）**：智能路由、三层缓存与单次任务成本上限均为按需启用能力，不配置时可完全不使用：
+> - **不使用智能路由**：省略 `ai.llm.routing`（或显式配置 `routing: { strategy: 'ordered', budget: { enabled: false } }`），框架严格按原有 `ai.llm.default -> fallbacks` 顺序调用模型，不执行任务自动分类与预算降级；
+> - **不使用缓存**：省略 `ai.cache`（或显式配置 `cache: { enabled: false }`），也可仅关闭其中某层（如 `semantic: { enabled: false }`），单次请求还可通过 `noCache: true` 跳过缓存；
+> - **不使用单次任务成本上限**：省略 `ai.runtime.maxCostPerTask` / `maxTokensPerTask`（以及配额、Agent 定义和请求中的 `maxCost` / `maxTokens`），不做单次任务费用拦截。
+
+- **任务级智能路由（`ai.llm.routing.strategy: 'smart'`）**：自动识别或显式指定 `taskType`，结合模型 `capabilities`、`contextWindow` 与 `pricing` 选模，并支持通过 `ai.llm.routing.tasks` 显式覆盖：
+
+  | 任务类型 (`taskType`) | 默认路由策略 |
+  |---|---|
+  | 简单问答 (`simple_qa`) | 低成本兼容模型（`tier: 'economy'` / 最低预估费用） |
+  | 复杂推理 (`complex_reasoning`) | 高能力推理模型（`capabilities.reasoning` / `tier: 'reasoning'`） |
+  | 图片分析 (`image_analysis`) | 多模态模型（`capabilities.multimodal: true`） |
+  | 知识库摘要 (`kb_summary`) | 低成本长上下文模型（`capabilities.longContext: true` 或大 `contextWindow` 中最低成本） |
+  | 数据提取 (`data_extraction`) | 结构化输出能力较强的模型（`capabilities.structuredOutput`） |
+  | 预算接近上限 (`ai.llm.routing.budget`) | 按使用率阈值触发 `downgrade` / `warn` / `downgrade_and_warn` / `block`，降级时保留多模态/工具兼容约束 |
+
+- **三层强隔离缓存（`ai.cache`）**：支持 **模型响应缓存 (`response`)**、**语义缓存 (`semantic`)** 与 **Embedding 缓存 (`embedding`)**，后端支持内存 LRU 与 Redis；全部三层强制按 **租户 (`scope`) × 权限指纹（角色/部门/白名单/`ragFilter`）× 模型版本 (`version || model`) × 知识库版本（文档入库/删除/重建/打标自动刷新）** 四维隔离，并提供 `GET /api/ai/cache/stats` 与 `POST /api/ai/cache/invalidate` 管理员接口。
+- **单次任务成本上限**：支持在 `ai.runtime.maxCostPerTask` / `maxTokensPerTask`、`ai.quota`、`defineAgent()` 与请求参数 `maxCost` / `maxTokens` 中分层声明（取最严格值，请求仅可收紧不可放宽）；每轮调用前校验预算并动态裁剪 `maxTokens`，跨多轮迭代、审批恢复与委派子运行树共享累计消耗，超限时立即拦截并返回 HTTP `429`（`TASK_COST_LIMIT_EXCEEDED`）。
+
+```js
+// config/config.local.js 关键配置片段
+ai: {
+  llm: {
+    default: 'standard',
+    fallbacks: ['cheap', 'reasoning', 'vision', 'longctx_cheap', 'structured'],
+    routing: {
+      strategy: 'smart',
+      budget: { enabled: true, warningThresholdRatio: 0.8, action: 'downgrade_and_warn' },
+    },
+    models: {
+      cheap: { model: 'mini', version: 'v1', pricing: { inputPerMillion: 0.2, outputPerMillion: 0.4, currency: 'USD' }, capabilities: { tier: 'economy' } },
+      reasoning: { model: 'reasoner', version: 'v1', pricing: { inputPerMillion: 5, outputPerMillion: 15, currency: 'USD' }, capabilities: { reasoning: 'high', tier: 'reasoning' } },
+      vision: { model: 'vl', version: 'v1', pricing: { inputPerMillion: 2, outputPerMillion: 4, currency: 'USD' }, capabilities: { multimodal: true } },
+      longctx_cheap: { model: 'long-lite', version: 'v1', contextWindow: 128000, pricing: { inputPerMillion: 0.3, outputPerMillion: 0.6, currency: 'USD' }, capabilities: { longContext: true, tier: 'economy' } },
+      structured: { model: 'struct-pro', version: 'v1', pricing: { inputPerMillion: 1, outputPerMillion: 2, currency: 'USD' }, capabilities: { structuredOutput: 'high' } },
+    },
+  },
+  cache: {
+    enabled: true,
+    store: { driver: 'memory' }, // 多副本可改为 { driver: 'redis', client }
+    response: { enabled: true, ttlMs: 300000 },
+    semantic: { enabled: true, ttlMs: 300000, similarityThreshold: 0.92 },
+    embedding: { enabled: true, ttlMs: 3600000 },
+  },
+  runtime: {
+    maxCostPerTask: 0.5,
+    maxTokensPerTask: 50000,
+  },
+}
+```
 
 ### 内置前端 Agent Studio 工作台（`/view/ai-studio`）
 

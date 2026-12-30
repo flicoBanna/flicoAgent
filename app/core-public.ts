@@ -13,19 +13,34 @@ export {
   defineWorkflowExtension,
 } from './ai/sdk/define';
 export type {
+  AiCacheOptions,
+  AiCacheStoreOptions,
   AiOptions,
   AiRuntimeContextBudgetOptions,
   AiRuntimeJobsOptions,
   AiRuntimeOptions,
   AiRuntimeSseOptions,
   BootstrapOptions,
+  BudgetNearLimitAction,
+  CacheLayerOptions,
+  CacheStoreDriver,
+  EmbeddingCacheOptions,
   JobStoreDriver,
   JobStoreOptions,
+  LlmBudgetRoutingOptions,
   LlmGenerationOptions,
   LlmModelOptions,
   LlmModelPricing,
   LlmOptions,
+  LlmRoutingOptions,
+  LlmTaskRouteOptions,
+  ModelCapabilityLevel,
+  ModelCostTier,
   QuotaLimits,
+  ResponseCacheOptions,
+  RoutingStrategy,
+  RoutingTaskType,
+  SemanticCacheOptions,
   ToolLedgerStoreDriver,
   ToolLedgerStoreOptions,
 } from './config/bootstrap-options';
@@ -68,9 +83,53 @@ export {
   type LangChainToolCall,
   type ModelUsageListener,
   type ModelUsageRecord,
+  type PlannerCacheOptions,
   type ResilientChatOptions,
   type ResilientChatStreamOptions,
 } from './ai/runtime/langchain/langchain-planner.service';
+export {
+  BudgetNearLimitException,
+  classifyTaskType,
+  orderModels,
+  resolveRoutingDecision,
+  type ModelRoutingOptions,
+  type RoutingBudgetContext,
+  type RoutingEvaluationResult,
+} from './ai/runtime/internal/model-routing';
+export {
+  TaskCostBudgetTracker,
+  TaskCostLimitExceededError,
+  resolveTaskCostBudgetConfig,
+  type ResolvedTaskCostBudgetConfig,
+  type TaskCostEvaluation,
+  type TaskCostLimitErrorDetails,
+} from './ai/runtime/internal/task-cost-budget';
+export {
+  AiCacheService,
+  computeLocalSemanticEmbedding,
+} from './ai/cache/ai-cache.service';
+export { CacheModule } from './ai/cache/cache.module';
+export { InMemoryCacheStore, RedisCacheStore } from './ai/cache/cache-store';
+export {
+  AI_CACHE_STORE,
+  type CacheBackendStore,
+  type CachedModelResponse,
+  type CacheEntryEnvelope,
+  type CacheInvalidateFilter,
+  type CacheIsolationInput,
+  type ResponseCacheLookupInput,
+  type ResponseCacheLookupResult,
+  type ResponseCacheStoreInput,
+} from './ai/cache/cache.interface';
+export {
+  buildCacheIsolationContext,
+  canonicalJson,
+  canonicalizeValue,
+  computePermissionFingerprint,
+  resolveModelVersion,
+} from './ai/cache/isolation';
+export { resolveCacheConfig, type ResolvedCacheConfig } from './ai/cache/load-cache-config';
+export { cosineSimilarity } from './ai/store/vector-similarity';
 export { AdaptedStructuredTool, SkillToolAdapter } from './ai/runtime/langchain/skill-tool.adapter';
 export {
   createAgentGraph,

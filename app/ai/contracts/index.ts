@@ -1,4 +1,10 @@
-import type { QuotaBudgetMode, QuotaLimits } from '../../config/bootstrap-options';
+import type {
+  BudgetNearLimitAction,
+  QuotaBudgetMode,
+  QuotaLimits,
+  RoutingStrategy,
+  RoutingTaskType,
+} from '../../config/bootstrap-options';
 import type { LongTermMemoryConfigSummary } from '../memory/long-term-memory.interface';
 import type { ObservabilityConfigSummary } from '../observability/observability.interface';
 import type { ChunkStrategy, RagFilter, RagRerankProviderType } from '../rag/rag.interface';
@@ -221,6 +227,93 @@ export interface PendingApproval {
   input: unknown;
 }
 
+/** 缓存层级标识 */
+export type CacheLayerName = 'response' | 'semantic' | 'embedding';
+
+/** 四维缓存隔离上下文（租户、权限、模型版本、知识库版本） */
+export interface CacheIsolationContext {
+  tenant: string;
+  permissionHash: string;
+  modelVersion: string;
+  kbVersion: string;
+  partitionKey: string;
+}
+
+/** 单次调用的缓存命中信息 */
+export interface CacheHitInfo {
+  hit: boolean;
+  layer?: CacheLayerName;
+  key?: string;
+  similarity?: number;
+  savedCost?: number;
+  isolation: CacheIsolationContext;
+}
+
+/** 预算预警 / 降级通知载荷 */
+export interface BudgetAlert {
+  source: 'daily_quota' | 'task_cost' | 'task_tokens' | 'combined';
+  status: 'near_limit' | 'exceeded';
+  utilization: number;
+  threshold: number;
+  action: BudgetNearLimitAction;
+  downgraded?: boolean;
+  fromModel?: string;
+  toModel?: string;
+  spent?: number;
+  limit?: number;
+  currency?: string;
+  message: string;
+}
+
+/** 智能模型路由决策摘要 */
+export interface RoutingDecision {
+  taskType: RoutingTaskType;
+  taskTypeSource: 'explicit' | 'inferred';
+  strategy: RoutingStrategy;
+  selectedModel: string;
+  candidates: string[];
+  budgetStatus?: 'ok' | 'near_limit' | 'exceeded';
+  budgetUtilization?: number;
+  budgetAction?: BudgetNearLimitAction;
+  downgraded?: boolean;
+  downgradedFrom?: string;
+  budgetWarning?: BudgetAlert;
+  reasons: string[];
+}
+
+/** 单次任务成本预算快照（可跨审批暂停/恢复、故障恢复与委派运行树共享） */
+export interface TaskCostBudgetSnapshot {
+  maxCost?: number;
+  maxTokens?: number;
+  spentCost: number;
+  spentTokens: number;
+  currency?: string;
+  warningRatio: number;
+  nearLimitAction: BudgetNearLimitAction;
+  warnings?: BudgetAlert[];
+}
+
+export interface CacheLayerStats {
+  enabled: boolean;
+  hits: number;
+  misses: number;
+  hitRate: number;
+  entries: number;
+  sets: number;
+  evictions: number;
+  invalidations: number;
+  estimatedSavedCost: number;
+  savedCalls: number;
+}
+
+export interface CacheStatsSnapshot {
+  enabled: boolean;
+  driver: 'memory' | 'redis';
+  response: CacheLayerStats;
+  semantic: CacheLayerStats;
+  embedding: CacheLayerStats;
+}
+
 export interface RunSummary {
   runId: string;
   agent: string;
@@ -282,6 +375,8 @@ export interface RunContinuation {
   };
   ancestry?: string[];
   ragFilter?: RagFilter | RagFilter[];
+  taskCostBudget?: TaskCostBudgetSnapshot;
+  taskType?: RoutingTaskType;
 }
 
 /** 运行图节点级检查点快照：用于故障/丢租约接管后从已完成节点之后精准恢复 */
@@ -322,6 +417,8 @@ export interface RunExecutionCheckpoint {
     accessQuota?: QuotaLimits;
   };
   ragFilter?: RagFilter | RagFilter[];
+  taskCostBudget?: TaskCostBudgetSnapshot;
+  taskType?: RoutingTaskType;
   otel?: {
     traceId: string;
     rootSpanId: string;
@@ -400,6 +497,12 @@ export interface Step {
   modelDurationMs?: number;
   /** 本步骤实际执行成功的模型注册名（或 fallback 切换后的目标模型名） */
   model?: string;
+  /** 本步骤的模型智能路由决策摘要 */
+  routing?: RoutingDecision;
+  /** 本步骤触发的预算接近上限提示/降级信息 */
+  budgetWarning?: BudgetAlert;
+  /** 本步骤缓存命中信息 */
+  cache?: CacheHitInfo;
   /** 步骤类型 */
   type: StepType;
   /** 所在循环轮次（从 1 开始递增） */
@@ -456,6 +559,14 @@ export interface RunResult {
   usageByPurpose?: Record<string, TokenUsage>;
   /** 依据已配置模型单价折算的费用明细 */
   cost?: CostEstimate;
+  /** 本次运行单次任务成本预算摘要 */
+  taskCostBudget?: TaskCostBudgetSnapshot;
+  /** 本次运行最近一次路由决策摘要 */
+  routing?: RoutingDecision;
+  /** 运行期间产生的预算预警/降级通知列表 */
+  budgetWarnings?: BudgetAlert[];
+  /** 若本次运行命中了响应/语义缓存 */
+  cache?: CacheHitInfo;
   /** 本次运行启动时锁定的 Agent 定义版本指纹 */
   definitionVersion?: AgentDefinitionVersionInfo;
   /** 本次运行的唯一 ID */
@@ -677,6 +788,7 @@ export type RuntimeEvent =
   | { type: 'delta'; content: string }
   | { type: 'delta_reset' }
   | { type: 'step'; step: Step; sequence?: number }
+  | { type: 'warning'; warning: BudgetAlert }
   | { type: 'status'; status: RunStatus; approval?: PendingApproval; failure?: RunFailure };
 
 /**
@@ -808,6 +920,12 @@ export interface LlmChatResult {
   usage?: TokenUsage;
   /** 依据模型单价折算的费用明细 */
   cost?: CostEstimate;
+  /** 模型智能路由决策摘要 */
+  routing?: RoutingDecision;
+  /** 预算接近上限提示/降级信息 */
+  budgetWarning?: BudgetAlert;
+  /** 响应/语义缓存命中信息 */
+  cache?: CacheHitInfo;
   /** 简化、纯净的最终文本输出 */
   output: string;
   /** 原始 assistant 消息（含 tool_calls 等元数据），用于回放与多轮会话状态维护 */
@@ -929,12 +1047,36 @@ export interface AgentConfigResponse {
     models: string[];
     fallbacks?: string[];
     pricingModels?: string[];
+    routing?: {
+      strategy: RoutingStrategy;
+      byPurpose?: Record<string, RoutingStrategy>;
+      tasks?: string[];
+      budget?: {
+        enabled: boolean;
+        warningThresholdRatio: number;
+        action: BudgetNearLimitAction;
+        downgradeModels?: string[];
+      };
+    };
     circuitBreaker?: {
       enabled: boolean;
       failureThreshold: number;
       cooldownMs: number;
       halfOpenMaxCalls: number;
     };
+  };
+  cache?: {
+    enabled: boolean;
+    driver: 'memory' | 'redis';
+    response: { enabled: boolean; ttlMs: number; maxEntries: number };
+    semantic: { enabled: boolean; ttlMs: number; maxEntries: number; similarityThreshold: number };
+    embedding: { enabled: boolean; ttlMs: number; maxEntries: number };
+  };
+  taskCostBudget?: {
+    maxCostPerTask?: number;
+    maxTokensPerTask?: number;
+    warningRatio: number;
+    nearLimitAction: BudgetNearLimitAction;
   };
   embedding: {
     default: string | null;

@@ -3,6 +3,7 @@ import { AccessController } from './access/access.controller';
 import { AccessModule } from './access/access.module';
 import { AgentModule } from './agent/agent.module';
 import { AiController } from './ai.controller';
+import { CacheModule } from './cache/cache.module';
 import { RunReviewController } from './eval/run-review.controller';
 import { QuotaModule } from './governance/quota.module';
 import { GuardrailModule } from './guardrail/guardrail.module';
@@ -42,6 +43,7 @@ import { WorkflowService } from './workflow/workflow.service';
     QuotaModule,
     ObservabilityModule,
     TriggerModule,
+    CacheModule,
   ],
   controllers: [
     AiController,
@@ -55,6 +57,6 @@ import { WorkflowService } from './workflow/workflow.service';
     WorkflowController,
   ],
   providers: [WorkflowCapabilities, WorkflowService],
-  exports: [AccessModule, QuotaModule, ObservabilityModule, TriggerModule, MemoryModule],
+  exports: [AccessModule, QuotaModule, ObservabilityModule, TriggerModule, MemoryModule, CacheModule],
 })
 export class AiModule {}

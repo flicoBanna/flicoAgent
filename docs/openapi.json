@@ -1097,10 +1097,59 @@
     },
     "/api/ai/agent/model-stats": {
       "get": {
-        "summary": "管理员查看当前进程模型策略、调用计数、并发、熔断和移动平均延迟",
+        "summary": "管理员查看当前进程模型策略、调用计数、并发、熔断、移动平均延迟与缓存统计",
         "responses": {
           "200": {
-            "description": "包含 strategy、byPurpose 与 items 的统计快照"
+            "description": "包含 strategy、byPurpose、items 与可选 cache 的统计快照"
+          },
+          "403": {
+            "description": "需要管理权限"
+          }
+        }
+      }
+    },
+    "/api/ai/cache/stats": {
+      "get": {
+        "summary": "管理员查看模型响应缓存、语义缓存与 Embedding 缓存实时命中统计",
+        "responses": {
+          "200": {
+            "description": "返回 response、semantic、embedding 三层缓存命中率、条目数与预估节省成本"
+          },
+          "403": {
+            "description": "需要管理权限"
+          }
+        }
+      }
+    },
+    "/api/ai/cache/invalidate": {
+      "post": {
+        "summary": "管理员按租户、权限、模型版本、知识库版本或缓存层精准失效缓存",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "layer": {
+                    "type": "string",
+                    "enum": ["all", "response", "semantic", "embedding"]
+                  },
+                  "tenant": { "type": "string" },
+                  "permissionHash": { "type": "string" },
+                  "modelVersion": { "type": "string" },
+                  "kbVersion": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "返回各缓存层移除条目数"
+          },
+          "400": {
+            "description": "失效过滤参数不合法"
           },
           "403": {
             "description": "需要管理权限"

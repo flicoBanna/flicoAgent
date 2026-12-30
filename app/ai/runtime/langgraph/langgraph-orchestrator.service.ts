@@ -11,18 +11,21 @@ import {
   OnModuleInit,
   Optional,
 } from '@nestjs/common';
-import type { QuotaLimits } from '../../../config/bootstrap-options';
+import type { QuotaLimits, RoutingTaskType } from '../../../config/bootstrap-options';
 import { ConfigService } from '../../../config/config.service';
 import type { AgentDefinition, AgentLoopMode } from '../../agent/agent.interface';
 import { AgentScannerService } from '../../agent/agent-scanner.service';
 import {
   AgentRunAccess,
   AuxiliaryModelCallRecord,
+  BudgetAlert,
+  CacheHitInfo,
   Citation,
   ExecutionResult,
   LlmMessage,
   LlmUserContent,
   PendingApproval,
+  RoutingDecision,
   RunContinuation,
   RunExecutionCheckpoint,
   RunFailure,
@@ -51,12 +54,15 @@ import { collectCitations } from '../../rag/citations';
 import { resolveRagOptions } from '../../rag/internal/load-rag-config';
 import { normalizeRagFilters } from '../../rag/internal/metadata-filter';
 import type { RagFilter } from '../../rag/rag.interface';
+import { RetrieverService } from '../../rag/retriever.service';
 import { SkillScannerService } from '../../skill/skill-scanner.service';
 import { ThreadCheckpoint, TraceListQuery } from '../../store/store.interface';
 import { ExecutorService } from '../../tool/executor.service';
 import { computeStableToolCallId } from '../../tool/tool-ledger';
 import { ToolRegistryService } from '../../tool/tool-registry.service';
 import {
+  calculateUsageCost,
+  isTokenUsage,
   resolveModelPricing,
   summarizeRunCost,
   summarizeTokenUsage,
@@ -76,6 +82,14 @@ import {
   normalizeAgentInput,
   summarizeContentForCheckpoint,
 } from '../internal/multimodal';
+import {
+  BudgetNearLimitException,
+  type RoutingBudgetContext,
+} from '../internal/model-routing';
+import {
+  TaskCostBudgetTracker,
+  TaskCostLimitExceededError,
+} from '../internal/task-cost-budget';
 import {
   buildStructuredOutputInstruction,
   validateStructuredOutput,
@@ -143,14 +157,33 @@ function isLeaseLostError(error: unknown, signal?: AbortSignal): boolean {
 function isQuotaExceededError(error: unknown): error is Error & { code?: string; status?: number } {
   if (!error || typeof error !== 'object') return false;
   const errObj = error as { code?: unknown; status?: unknown; getResponse?: () => unknown };
-  if (errObj.code === 'QUOTA_EXCEEDED') return true;
+  if (
+    errObj.code === 'QUOTA_EXCEEDED'
+    || errObj.code === 'TASK_COST_LIMIT_EXCEEDED'
+    || errObj.code === 'BUDGET_NEAR_LIMIT'
+  ) return true;
   if (errObj.status === HttpStatus.TOO_MANY_REQUESTS) {
     const resp = typeof errObj.getResponse === 'function' ? errObj.getResponse() : undefined;
-    if (resp && typeof resp === 'object' && (resp as { code?: unknown }).code === 'QUOTA_EXCEEDED') {
+    if (
+      resp
+      && typeof resp === 'object'
+      && (
+        (resp as { code?: unknown }).code === 'QUOTA_EXCEEDED'
+        || (resp as { code?: unknown }).code === 'TASK_COST_LIMIT_EXCEEDED'
+        || (resp as { code?: unknown }).code === 'BUDGET_NEAR_LIMIT'
+      )
+    ) {
       return true;
     }
   }
   return false;
+}
+
+export interface AgentRunRuntimeOptions {
+  taskType?: RoutingTaskType;
+  maxCost?: number;
+  maxTokens?: number;
+  cacheBypass?: boolean;
 }
 
 function serializeObservation(value: unknown): string {
@@ -235,6 +268,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     @Optional() schedulerService?: RunSchedulerService,
     @Optional() hookRegistry?: RuntimeHookRegistry,
     @Optional() @Inject(JOB_STORE) jobStore?: JobStore,
+    @Optional() private readonly retriever?: RetrieverService,
   ) {
     this.adapter = new SkillToolAdapter(this.skills, this.tools);
     if (typeof this.trace?.load === 'function') {
@@ -354,6 +388,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     rawThreadId?: string,
     access?: AgentRunAccess,
     externalSignal?: AbortSignal,
+    runOptions?: AgentRunRuntimeOptions,
   ): Promise<RunResult> {
     if (externalSignal?.aborted) {
       const abortErr = new Error('Agent execution aborted');
@@ -427,6 +462,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         access?.agents,
         ownership,
         admissionReservation,
+        access,
+        runOptions,
       );
       const result = threadEnabled && typeof this.checkpointService?.runTurn === 'function'
         ? await this.checkpointService.runTurn(checkpointId, execute)
@@ -467,6 +504,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     input: unknown,
     threadId?: string,
     access?: AgentRunAccess,
+    runOptions?: AgentRunRuntimeOptions,
   ): Promise<RunSummary> {
     const { agent, threadId: resolvedThreadId } = this.prepareAgentAccess(agentName, threadId, access);
     const threadEnabled = this.threadService.isThreadEnabled();
@@ -507,6 +545,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         checkpointId,
         threadEnabled,
         access,
+        ...(runOptions ? { runOptions } : {}),
       });
     } catch (error) {
       await this.quotaService?.settleReservation(admissionReservation, {}).catch(() => undefined);
@@ -914,6 +953,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         job.access?.agents,
         ownership,
         await takeAdmission(),
+        job.access,
+        job.runOptions,
       );
       if (job.threadEnabled && job.checkpointId && typeof this.checkpointService?.runTurn === 'function') {
         await this.checkpointService.runTurn(job.checkpointId, task);
@@ -1135,11 +1176,15 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       return;
     }
 
-    const failure: RunFailure = error instanceof ForbiddenException
-      ? { code: 'FORBIDDEN', message: error.message }
-      : isQuotaExceededError(error)
-        ? { code: 'QUOTA_EXCEEDED', message: error.message }
-        : { code: 'MODEL_FAILED', message: 'Agent execution failed' };
+    const failure: RunFailure = error instanceof TaskCostLimitExceededError
+      ? { code: 'TASK_COST_LIMIT_EXCEEDED', message: error.message }
+      : error instanceof BudgetNearLimitException
+        ? { code: 'BUDGET_NEAR_LIMIT', message: error.message }
+        : error instanceof ForbiddenException
+          ? { code: 'FORBIDDEN', message: error.message }
+          : isQuotaExceededError(error)
+            ? { code: error.code ?? 'QUOTA_EXCEEDED', message: error.message }
+            : { code: 'MODEL_FAILED', message: 'Agent execution failed' };
     let transitionedToFailed = false;
     let ownershipLost = false;
     let reservedQuota: ReservedQuotaDelta | null = null;
@@ -1187,6 +1232,9 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     allowedAgents?: readonly string[],
     ownership?: RunOwnership,
     admissionReservation?: QuotaReservation,
+    access?: AgentRunAccess,
+    runOptions?: AgentRunRuntimeOptions,
+    sharedTaskCostBudget?: TaskCostBudgetTracker,
   ): Promise<RunResult> {
     const { input, threadId } = run;
     const agentName = agent.name;
@@ -1286,6 +1334,31 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     );
     const maxIterations = resolveMaxIterations(this.config);
 
+    const quotaLimitsForTask = this.quotaService
+      ? (await this.quotaService.getQuotaStatus({
+        scope: run.scope,
+        keyId: quotaAccess?.keyId,
+        userId: quotaAccess?.userId,
+        agent: agentName,
+        accessQuota: quotaAccess?.accessQuota,
+      }).catch(() => undefined))?.limits
+      : quotaAccess?.accessQuota;
+
+    const taskCostBudget = sharedTaskCostBudget ?? TaskCostBudgetTracker.createEffective({
+      config: this.config,
+      quotaLimits: quotaLimitsForTask,
+      agentLimits: {
+        maxCostPerTask: agent.maxCostPerTask,
+        maxCostPerRun: agent.maxCostPerRun,
+        maxTokensPerTask: agent.maxTokensPerTask,
+        maxTokensPerRun: agent.maxTokensPerRun,
+      },
+      requestLimits: {
+        maxCost: runOptions?.maxCost,
+        maxTokens: runOptions?.maxTokens,
+      },
+    });
+
     return this.runGraphLifecycle({
       agent,
       run,
@@ -1314,6 +1387,10 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       signal,
       ownership,
       admissionReservation,
+      access,
+      taskType: runOptions?.taskType ?? agent.taskType,
+      cacheBypass: runOptions?.cacheBypass,
+      taskCostBudget,
     });
   }
 
@@ -1393,6 +1470,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       signal,
       ownership,
       admissionReservation,
+      taskType: execCp.taskType ?? agent.taskType,
+      taskCostBudget: TaskCostBudgetTracker.fromSnapshot(execCp.taskCostBudget),
     });
   }
 
@@ -1456,6 +1535,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       emit: undefined,
       signal,
       ownership,
+      taskType: continuation.taskType ?? agent.taskType,
+      taskCostBudget: TaskCostBudgetTracker.fromSnapshot(continuation.taskCostBudget),
     });
   }
 
@@ -1474,6 +1555,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       quotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits };
       ragFilter?: RagFilter | RagFilter[];
       otelContext?: OtelTraceContext;
+      taskCostBudget?: TaskCostBudgetTracker;
+      taskType?: RoutingTaskType;
     },
   ): Promise<void> {
     if (typeof this.trace?.updateRun !== 'function') {
@@ -1521,6 +1604,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       userPlainText: meta.userPlainText,
       ...(meta.quotaAccess ? { quotaAccess: { ...meta.quotaAccess } } : {}),
       ...(meta.ragFilter ? { ragFilter: meta.ragFilter } : {}),
+      ...(meta.taskCostBudget ? { taskCostBudget: meta.taskCostBudget.toSnapshot() } : {}),
+      ...(meta.taskType ? { taskType: meta.taskType } : {}),
       ...(meta.otelContext ? {
         otel: {
           traceId: meta.otelContext.traceId,
@@ -1569,13 +1654,21 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     signal?: AbortSignal;
     ownership?: RunOwnership;
     admissionReservation?: QuotaReservation;
+    access?: AgentRunAccess;
+    taskType?: RoutingTaskType;
+    cacheBypass?: boolean;
+    taskCostBudget?: TaskCostBudgetTracker;
   }): Promise<RunResult> {
     const {
       agent, run, steps, initialState, startFromExecute, startNode, budget, ancestry,
       threadEnabled, checkpointId, checkpoint, checkpointUpdatedAt, userInputText, userPlainText,
       retrieveTool, accessRagFilter, quotaAccess, otelContext, emit, signal, ownership,
+      access, taskType, cacheBypass, taskCostBudget,
     } = params;
     let openAdmissionReservation = params.admissionReservation;
+    let lastRouting: RoutingDecision | undefined;
+    let lastCache: CacheHitInfo | undefined;
+    const budgetWarnings: BudgetAlert[] = taskCostBudget?.warnings ? [...taskCostBudget.warnings] : [];
     const agentName = agent.name;
     const isDelegated = Boolean(run.parentRunId);
     const inheritedRagFilters = normalizeRagFilters(accessRagFilter);
@@ -1600,7 +1693,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
           required: ['agent', 'input'],
           additionalProperties: false,
         },
-        args => this.delegate(agent, run, budget, ancestry, args, signal, effectiveRagFilters, otelContext, delegateSpanMeta),
+        args => this.delegate(agent, run, budget, ancestry, args, signal, effectiveRagFilters, otelContext, delegateSpanMeta, quotaAccess, access, taskCostBudget),
       ));
     }
 
@@ -1646,6 +1739,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       agentModel: agent.model,
       agentFallbacks: agent.fallbacks,
       ...(Object.keys(agentLlmOptions).length ? { agentLlmOptions } : {}),
+      ...(taskType ? { taskType } : {}),
       ...(agent.outputSchema ? { outputSchema: agent.outputSchema } : {}),
       ...(agent.maxOutputRetries !== undefined ? { maxOutputRetries: agent.maxOutputRetries } : {}),
       mode: agent.mode,
@@ -1687,6 +1781,122 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         };
       },
       maintainModelBudget: reservation => this.quotaService?.maintainReservation(reservation),
+      beforeTaskCostCheck: async (ctx) => {
+        const needsQuotaStatus = Boolean(
+          this.quotaService?.isEnabled({
+            scope: run.scope,
+            keyId: quotaAccess?.keyId,
+            userId: quotaAccess?.userId,
+            agent: agentName,
+            accessQuota: quotaAccess?.accessQuota,
+          }),
+        );
+        if (!taskCostBudget && !needsQuotaStatus) {
+          return undefined;
+        }
+        const effectiveModel = ctx.model ?? agent.model;
+        const pricing = resolveModelPricing(this.config, effectiveModel);
+        let taskEval: ReturnType<TaskCostBudgetTracker['assertBeforeCall']> | undefined;
+        if (taskCostBudget) {
+          taskEval = taskCostBudget.assertBeforeCall({
+            estimatedPromptTokens: ctx.estimatedPromptTokens,
+            pricing,
+            requestedMaxTokens: ctx.maxTokens ?? agent.maxTokens,
+          });
+        }
+        let dailyUtil = 0;
+        let dailySpent: number | undefined;
+        let dailyLimit: number | undefined;
+        if (needsQuotaStatus && this.quotaService) {
+          const status = await this.quotaService.getQuotaStatus({
+            scope: run.scope,
+            keyId: quotaAccess?.keyId,
+            userId: quotaAccess?.userId,
+            agent: agentName,
+            accessQuota: quotaAccess?.accessQuota,
+          }).catch(() => undefined);
+          if (status?.enabled) {
+            const costLimit = status.limits.dailyCost;
+            const tokenLimit = status.limits.dailyTokens;
+            const costUsed = status.used.cost + (status.reserved?.cost ?? 0);
+            const tokenUsed = status.used.tokens + (status.reserved?.tokens ?? 0);
+            const costRatio = costLimit && costLimit > 0 ? costUsed / costLimit : 0;
+            const tokenRatio = tokenLimit && tokenLimit > 0 ? tokenUsed / tokenLimit : 0;
+            if (costRatio >= tokenRatio && costLimit) {
+              dailyUtil = costRatio;
+              dailySpent = costUsed;
+              dailyLimit = costLimit;
+            } else if (tokenLimit) {
+              dailyUtil = tokenRatio;
+              dailySpent = tokenUsed;
+              dailyLimit = tokenLimit;
+            }
+          }
+        }
+        const taskUtil = taskEval?.utilization ?? 0;
+        let budgetContext: RoutingBudgetContext | undefined;
+        if (taskUtil > 0 || dailyUtil > 0) {
+          const useTask = taskUtil >= dailyUtil && Boolean(taskEval);
+          budgetContext = useTask
+            ? {
+              utilization: taskEval!.utilization,
+              source: taskEval!.source,
+              spent: taskEval!.spent,
+              limit: taskEval!.limit,
+              currency: taskEval!.currency,
+              warningThresholdRatio: taskCostBudget?.warningRatio,
+              action: taskCostBudget?.nearLimitAction,
+            }
+            : {
+              utilization: dailyUtil,
+              source: 'daily_quota',
+              spent: dailySpent,
+              limit: dailyLimit,
+            };
+        }
+        return {
+          ...(taskEval?.cappedMaxTokens !== undefined ? { maxTokens: taskEval.cappedMaxTokens } : {}),
+          ...(budgetContext ? { budgetContext } : {}),
+        };
+      },
+      afterTaskCostRecord: async (ctx) => {
+        if (ctx.routing) lastRouting = ctx.routing;
+        if (ctx.cache) lastCache = ctx.cache;
+        if (ctx.budgetWarning) {
+          budgetWarnings.push(ctx.budgetWarning);
+          taskCostBudget?.recordWarning(ctx.budgetWarning);
+          await Promise.resolve(emit?.({ type: 'warning', warning: ctx.budgetWarning })).catch(() => undefined);
+          this.subscriptionService.notifySubscribers(run.runId, { event: 'warning', data: ctx.budgetWarning });
+        }
+        if (taskCostBudget && !ctx.cache?.hit && isTokenUsage(ctx.usage)) {
+          const pricing = resolveModelPricing(this.config, ctx.model ?? agent.model);
+          const callCost = pricing ? calculateUsageCost(ctx.usage, pricing) : undefined;
+          taskCostBudget.recordActualCall(ctx.usage, callCost);
+        }
+      },
+      resolveCacheContext: async (ctx) => {
+        if (!this.planner.getCacheService?.()?.isEnabled() || cacheBypass) {
+          return cacheBypass ? { bypass: true } : undefined;
+        }
+        const kbVersion = this.retriever
+          ? await this.retriever.getKnowledgeBaseVersion().catch(() => undefined)
+          : undefined;
+        return {
+          scope: run.scope,
+          access,
+          permissions: {
+            userId: quotaAccess?.userId,
+            keyId: quotaAccess?.keyId,
+            agent: agentName,
+            agents: params.allowedAgents,
+            skills: agent.skills,
+            tools: agent.tools,
+            ragFilter: effectiveRagFilters,
+          },
+          ...(kbVersion ? { kbVersion } : {}),
+          allowSemantic: !ctx.hasTools,
+        };
+      },
       beforeModelBudgetReserve: async (ctx) => {
         const reuse = isDelegated ? undefined : openAdmissionReservation;
         if (!isDelegated) {
@@ -1722,6 +1932,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         quotaAccess,
         ragFilter: checkpointRagFilter,
         otelContext,
+        taskCostBudget,
+        taskType,
       }),
       onBeforeModelCall: ctx => this.hookRegistry.emit('beforeModelCall', {
         runId: run.runId,
@@ -1766,7 +1978,7 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       } : undefined,
       executeCall: (call, options) => {
         if (call.name === DELEGATE_TOOL) {
-          return this.delegate(agent, run, budget, ancestry, call.args, signal, effectiveRagFilters, otelContext, delegateSpanMeta, quotaAccess);
+          return this.delegate(agent, run, budget, ancestry, call.args, signal, effectiveRagFilters, otelContext, delegateSpanMeta, quotaAccess, access, taskCostBudget);
         }
         const stableCallId = call.stableCallId
           ?? computeStableToolCallId(options?.iteration ?? 0, options?.callIndex ?? 0, call.name, call.args);
@@ -1950,6 +2162,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         ...(inheritedRagFilters.length === 1
           ? { ragFilter: inheritedRagFilters[0] }
           : (inheritedRagFilters.length > 1 ? { ragFilter: inheritedRagFilters } : {})),
+        ...(taskCostBudget ? { taskCostBudget: taskCostBudget.toSnapshot() } : {}),
+        ...(taskType ? { taskType } : {}),
       };
 
       let pausedQuotaDelta: ReservedQuotaDelta | null = null;
@@ -2212,6 +2426,10 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       else delete record.cost;
       if (record.usageByPurpose) record.usageByPurpose = record.usageByPurpose;
       else if (initialUsageByPurpose) record.usageByPurpose = initialUsageByPurpose;
+      if (taskCostBudget) record.taskCostBudget = taskCostBudget.toSnapshot();
+      if (lastRouting) record.routing = lastRouting;
+      if (budgetWarnings.length) record.budgetWarnings = [...budgetWarnings];
+      if (lastCache) record.cache = lastCache;
       if (citations.length) record.citations = citations;
       else delete record.citations;
       delete record.approval;
@@ -2343,6 +2561,10 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
       ...(finalUsage ? { usage: finalUsage } : {}),
       ...(finalUsageByPurpose ? { usageByPurpose: finalUsageByPurpose } : {}),
       ...(finalCost ? { cost: finalCost } : {}),
+      ...(saved.taskCostBudget ? { taskCostBudget: saved.taskCostBudget } : {}),
+      ...(saved.routing ? { routing: saved.routing } : {}),
+      ...(saved.budgetWarnings?.length ? { budgetWarnings: saved.budgetWarnings } : {}),
+      ...(saved.cache ? { cache: saved.cache } : {}),
       ...(saved.definitionVersion ? { definitionVersion: saved.definitionVersion } : {}),
       modelDurationMs,
       ...(citations.length ? { citations } : {}),
@@ -2365,6 +2587,8 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
     parentOtelContext?: OtelTraceContext,
     delegateSpanMeta?: Map<string, { spanId: string; startTimeMs: number }>,
     quotaAccess?: { keyId?: string; userId?: string; accessQuota?: QuotaLimits },
+    access?: AgentRunAccess,
+    taskCostBudget?: TaskCostBudgetTracker,
   ): Promise<ExecutionResult> {
     const failure = (code: string, message: string, childRunId?: string): ExecutionResult => ({
       type: 'tool',
@@ -2422,6 +2646,12 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         accessRagFilter,
         quotaAccess,
         parentOtelContext ? { context: parentOtelContext, parentSpanId: delegateSpanId } : undefined,
+        undefined,
+        undefined,
+        undefined,
+        access,
+        undefined,
+        taskCostBudget,
       );
       const lastStep = result.steps.at(-1);
       if (lastStep?.error || lastStep?.type === 'guardrail') {
@@ -2438,9 +2668,12 @@ export class LangGraphOrchestratorService implements OnModuleInit, OnModuleDestr
         output: { agent: child.name, runId: childRun.runId, output: result.output },
       };
     } catch (error) {
+      const isTaskCostErr = error instanceof TaskCostLimitExceededError;
       const isQuotaErr = isQuotaExceededError(error);
-      const errCode = isQuotaErr ? 'QUOTA_EXCEEDED' : 'DELEGATE_FAILED';
-      const errMsg = isQuotaErr && error instanceof Error ? error.message : 'Sub-agent execution failed';
+      const errCode = isTaskCostErr
+        ? 'TASK_COST_LIMIT_EXCEEDED'
+        : (isQuotaErr ? (error.code ?? 'QUOTA_EXCEEDED') : 'DELEGATE_FAILED');
+      const errMsg = (isTaskCostErr || isQuotaErr) && error instanceof Error ? error.message : 'Sub-agent execution failed';
       await this.trace.addStep(childRun.runId, {
         type: 'final',
         iteration: 1,

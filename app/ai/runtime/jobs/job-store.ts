@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type Knex from 'knex';
+import type { RoutingTaskType } from '../../../config/bootstrap-options';
 import type { AgentRunAccess } from '../../contracts';
 import { withFileLock } from '../../store/internal/file-lock';
 import type { RedisLikeClient, RedisStoreCommonOptions } from '../../store/reference/redis-store';
@@ -21,6 +22,12 @@ export interface BackgroundJobRecord {
   checkpointId?: string;
   threadEnabled?: boolean;
   access?: AgentRunAccess;
+  runOptions?: {
+    taskType?: RoutingTaskType;
+    maxCost?: number;
+    maxTokens?: number;
+    cacheBypass?: boolean;
+  };
   approved?: boolean;
   approvalId?: string;
   status: JobStatus;

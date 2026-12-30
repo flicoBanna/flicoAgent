@@ -20,7 +20,7 @@ import type { AgentAccessOptions } from '../../config/bootstrap-options';
 import { ConfigService } from '../../config/config.service';
 import { DatabaseProvider } from '../../extend/database.provider';
 
-const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval|feedback|evaluate))?)?|list|graph|model-stats)|tool\/list|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?|quota|observability\/(?:metrics|prometheus|spans|flush)|memory\/(?:profile(?:\/facts(?:\/[^/]+)?)?|profiles))\/?$/i;
+const agentRoute = /^\/api\/ai\/(?:agent\/(?:run(?:\/stream)?|runs(?:\/[^/]+(?:\/(?:events|cancel|approval|feedback|evaluate))?)?|list|graph|model-stats)|cache\/(?:stats|invalidate)|tool\/list|trace\/[^/]+(?:\/usage)?|chat(?:\/stream)?|skill\/[^/]+\/invoke|threads(?:\/[^/]+(?:\/clear)?)?|quota|observability\/(?:metrics|prometheus|spans|flush)|memory\/(?:profile(?:\/facts(?:\/[^/]+)?)?|profiles))\/?$/i;
 const publicAgentConfigRoute = /^\/api\/ai\/agent\/config\/?$/i;
 const ragRoute = /^\/api\/ai\/rag\/(?:documents(?:\/tags)?|rebuild(?:\/(?:async|jobs(?:\/[^/]+)?))?|preview|chunk|chunks(?:\/tags)?|tags(?:\/auto)?|tagging\/rules|wiki\/(?:pages|page))\/?$/i;
 const accessRoute = /^\/api\/ai\/access(?:\/.*)?$/i;

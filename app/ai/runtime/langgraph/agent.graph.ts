@@ -1,9 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { END, START, StateGraph } from '@langchain/langgraph';
 import type { StructuredTool } from '@langchain/core/tools';
-import type { LlmGenerationOptions } from '../../../config/bootstrap-options';
+import type { LlmGenerationOptions, RoutingTaskType } from '../../../config/bootstrap-options';
 import type { AgentLoopMode } from '../../agent/agent.interface';
-import type { ExecutionResult, LlmFallbackEvent, LlmMessage, LlmToolMessage, ModelCallPurpose, TokenUsage } from '../../contracts';
+import type {
+  BudgetAlert,
+  CacheHitInfo,
+  ExecutionResult,
+  LlmFallbackEvent,
+  LlmMessage,
+  LlmToolMessage,
+  ModelCallPurpose,
+  RoutingDecision,
+  TokenUsage,
+} from '../../contracts';
 import type { QuotaReservation } from '../../governance/quota.interface';
 import { CapabilityApprovalRequired, ExecutorService } from '../../tool/executor.service';
 import { computeStableToolCallId } from '../../tool/tool-ledger';
@@ -12,6 +22,7 @@ import type { ContextBudgetBreakdown } from '../internal/context-budget';
 import type { ResolvedLlm } from '../internal/load-llm-config';
 import { sanitizeLlmFallbackMessage } from '../internal/llm-circuit-breaker';
 import { DEFAULT_TOOL_CONCURRENCY } from '../internal/load-runtime-config';
+import type { RoutingBudgetContext } from '../internal/model-routing';
 import {
   buildStructuredOutputRepairPrompt,
   DEFAULT_MAX_OUTPUT_RETRIES,
@@ -21,6 +32,7 @@ import type {
   CandidateModelAdaptation,
   LangChainPlannerService,
   LangChainToolCall,
+  PlannerCacheOptions,
 } from '../langchain/langchain-planner.service';
 import {
   AgentStateAnnotation,
@@ -93,6 +105,7 @@ export interface AgentGraphDeps {
   agentModel?: string;
   agentFallbacks?: string[];
   agentLlmOptions?: LlmGenerationOptions;
+  taskType?: RoutingTaskType;
   outputSchema?: Record<string, unknown>;
   maxOutputRetries?: number;
   mode?: AgentLoopMode;
@@ -105,6 +118,30 @@ export interface AgentGraphDeps {
   resetDelta?: () => void | Promise<void>;
   recordStep?: (step: GraphStep) => Promise<void> | void;
   onNodeCheckpoint?: (snapshot: GraphNodeCheckpoint) => Promise<void> | void;
+  /** 每次模型调用前执行单次任务成本上限校验并返回预算上下文（用于智能路由降级/提示与输出裁剪） */
+  beforeTaskCostCheck?: (ctx: {
+    stage: string;
+    iteration: number;
+    model?: string;
+    estimatedPromptTokens: number;
+    maxTokens?: number;
+  }) => Promise<{ maxTokens?: number; budgetContext?: RoutingBudgetContext } | undefined>;
+  /** 每次模型调用完成后向单次任务成本预算入账并上报路由/预警信息 */
+  afterTaskCostRecord?: (ctx: {
+    stage: string;
+    iteration: number;
+    model?: string;
+    usage?: TokenUsage | null;
+    routing?: RoutingDecision;
+    budgetWarning?: BudgetAlert;
+    cache?: CacheHitInfo;
+  }) => Promise<void> | void;
+  /** 解析本次模型调用的缓存隔离上下文 */
+  resolveCacheContext?: (ctx: {
+    stage: string;
+    iteration: number;
+    hasTools: boolean;
+  }) => Promise<PlannerCacheOptions | undefined> | PlannerCacheOptions | undefined;
   prepareModelInput?: (
     messages: LlmMessage[],
     tools: StructuredTool[],
@@ -255,28 +292,65 @@ function estimateRoughPromptTokens(messages: readonly LlmMessage[]): number {
   return Math.max(1, total);
 }
 
-async function planWithBudget<TResult extends { model?: string; usage?: TokenUsage }>(
+async function planWithBudget<TResult extends {
+  model?: string;
+  usage?: TokenUsage;
+  routing?: RoutingDecision;
+  budgetWarning?: BudgetAlert;
+  cache?: CacheHitInfo;
+}>(
   deps: Partial<AgentGraphDeps> | undefined,
   stage: string,
   iteration: number,
   prepared: { messages: LlmMessage[]; breakdown?: ContextBudgetBreakdown },
-  invoke: (budgetCap: { maxTokens?: number; hardBudgetTokens?: number; signal?: AbortSignal }) => Promise<TResult>,
+  invoke: (budgetCap: {
+    maxTokens?: number;
+    hardBudgetTokens?: number;
+    signal?: AbortSignal;
+    budgetContext?: RoutingBudgetContext;
+  }) => Promise<TResult>,
 ): Promise<TResult> {
   const estimatedPromptTokens = prepared.breakdown?.totalPromptTokens ?? estimateRoughPromptTokens(prepared.messages);
+  const stagePurposeMap: Record<string, ModelCallPurpose> = {
+    plan: 'plan',
+    'make-plan': 'make_plan',
+    review: 'review',
+    synthesize: 'synthesize',
+    'validate-output': 'output_repair',
+  };
+  const previewModel = deps?.agentModel ?? deps?.planner?.previewRoutingModel?.(prepared.messages, [], {
+    fallbacks: deps.agentFallbacks,
+    purpose: stagePurposeMap[stage] ?? 'plan',
+    maxTokens: deps.agentLlmOptions?.maxTokens,
+    taskType: deps.taskType,
+    outputSchema: (stage === 'plan' || stage === 'synthesize' || stage === 'validate-output') ? deps.outputSchema : undefined,
+    hasKnowledgeContext: prepared.messages.some(m => m.role === 'tool'),
+  });
+  const taskCostCheck = await deps?.beforeTaskCostCheck?.({
+    stage,
+    iteration,
+    model: previewModel ?? deps.agentModel,
+    estimatedPromptTokens,
+    maxTokens: deps.agentLlmOptions?.maxTokens,
+  });
+  const effectiveRequestedMaxTokens = taskCostCheck?.maxTokens ?? deps?.agentLlmOptions?.maxTokens;
   const reservation = await deps?.beforeModelBudgetReserve?.({
     stage,
     iteration,
     model: deps.agentModel,
     estimatedPromptTokens,
-    maxTokens: deps.agentLlmOptions?.maxTokens,
+    maxTokens: effectiveRequestedMaxTokens,
   });
   let settledModel = deps?.agentModel;
   let settledUsage: TokenUsage | null | undefined;
+  let settledRouting: RoutingDecision | undefined;
+  let settledWarning: BudgetAlert | undefined;
+  let settledCache: CacheHitInfo | undefined;
   let lease: { signal: AbortSignal; stop: () => void } | undefined;
   try {
     lease = await deps?.maintainModelBudget?.(reservation);
     const approvedTokens = reservation?.approvedTokens;
-    let cappedMaxTokens = deps?.agentLlmOptions?.maxTokens;
+    let cappedMaxTokens = effectiveRequestedMaxTokens;
     if (typeof approvedTokens === 'number' && Number.isFinite(approvedTokens) && approvedTokens > 0) {
       const remainingOutput = Math.floor(approvedTokens) - estimatedPromptTokens;
       if (remainingOutput < 1) {
@@ -293,15 +367,28 @@ async function planWithBudget<TResult extends { model?: string; usage?: TokenUsa
       ...(lease ? { signal: deps?.signal ? AbortSignal.any([deps.signal, lease.signal]) : lease.signal } : {}),
       ...(cappedMaxTokens !== undefined ? { maxTokens: cappedMaxTokens } : {}),
       ...(approvedTokens !== undefined ? { hardBudgetTokens: approvedTokens } : {}),
+      ...(taskCostCheck?.budgetContext ? { budgetContext: taskCostCheck.budgetContext } : {}),
     });
     settledModel = result.model ?? deps?.agentModel;
     settledUsage = isTokenUsage(result.usage) ? result.usage : null;
+    settledRouting = result.routing;
+    settledWarning = result.budgetWarning;
+    settledCache = result.cache;
     return result;
   } finally {
     lease?.stop();
     await deps?.afterModelBudgetSettle?.(reservation, {
       model: settledModel,
       usage: settledUsage,
+    });
+    await deps?.afterTaskCostRecord?.({
+      stage,
+      iteration,
+      model: settledModel,
+      usage: settledUsage,
+      routing: settledRouting,
+      budgetWarning: settledWarning,
+      cache: settledCache,
     });
   }
 }
@@ -378,6 +465,8 @@ function createTextStage(
       breakdown: prepared.breakdown,
     });
     const fallbackSteps: GraphStep[] = [];
+    const cacheContext = await deps.resolveCacheContext?.({ stage: node, iteration, hasTools: false });
+    const hasKnowledgeContext = state.messages.some(m => m.role === 'tool');
     const startedAt = Date.now();
     const result = await planWithBudget(deps, node, iteration, prepared, budgetCap => deps.planner!.plan(
       rawMessages,
@@ -388,6 +477,11 @@ function createTextStage(
         ...(deps.agentLlmOptions ?? {}),
         ...(budgetCap.maxTokens !== undefined ? { maxTokens: budgetCap.maxTokens } : {}),
         ...(budgetCap.hardBudgetTokens !== undefined ? { hardBudgetTokens: budgetCap.hardBudgetTokens } : {}),
+        ...(budgetCap.budgetContext ? { budgetContext: budgetCap.budgetContext } : {}),
+        ...(deps.taskType ? { taskType: deps.taskType } : {}),
+        ...(node === 'synthesize' && deps.outputSchema ? { outputSchema: deps.outputSchema } : {}),
+        ...(hasKnowledgeContext ? { hasKnowledgeContext: true } : {}),
+        ...(cacheContext ? { cacheContext } : {}),
         purpose,
         signal: budgetCap.signal ?? deps.signal,
         ...(deps.prepareForModel ? {
@@ -423,6 +517,9 @@ function createTextStage(
       purpose,
       iteration,
       ...(result.model ? { model: result.model } : {}),
+      ...(result.routing ? { routing: result.routing } : {}),
+      ...(result.budgetWarning ? { budgetWarning: result.budgetWarning } : {}),
+      ...(result.cache ? { cache: result.cache } : {}),
       output: terminalError ? stage.update.finalAnswer : stage.output,
       error: stage.error,
       usage,
@@ -646,6 +743,12 @@ export function createPlanNode(deps?: Partial<AgentGraphDeps>) {
       breakdown: prepared.breakdown,
     });
     const fallbackSteps: GraphStep[] = [];
+    const cacheContext = await deps.resolveCacheContext?.({
+      stage: 'plan',
+      iteration: currentIteration,
+      hasTools: state.tools.length > 0,
+    });
+    const hasKnowledgeContext = state.messages.some(m => m.role === 'tool');
     const startedAt = Date.now();
     const planResult = await planWithBudget(deps, 'plan', currentIteration, prepared, budgetCap => deps.planner!.plan(rawMessages, state.tools, {
       model: deps.agentModel,
@@ -653,6 +756,11 @@ export function createPlanNode(deps?: Partial<AgentGraphDeps>) {
       ...(deps.agentLlmOptions ?? {}),
       ...(budgetCap.maxTokens !== undefined ? { maxTokens: budgetCap.maxTokens } : {}),
       ...(budgetCap.hardBudgetTokens !== undefined ? { hardBudgetTokens: budgetCap.hardBudgetTokens } : {}),
+      ...(budgetCap.budgetContext ? { budgetContext: budgetCap.budgetContext } : {}),
+      ...(deps.taskType ? { taskType: deps.taskType } : {}),
+      ...(deps.outputSchema ? { outputSchema: deps.outputSchema } : {}),
+      ...(hasKnowledgeContext ? { hasKnowledgeContext: true } : {}),
+      ...(cacheContext ? { cacheContext } : {}),
       purpose: 'plan',
       signal: budgetCap.signal ?? deps.signal,
       ...(deps.prepareForModel ? {
@@ -687,6 +795,9 @@ export function createPlanNode(deps?: Partial<AgentGraphDeps>) {
         ...buildPlanToolStep(currentIteration, normalizedToolCalls),
         purpose: 'plan',
         ...(planResult.model ? { model: planResult.model } : {}),
+        ...(planResult.routing ? { routing: planResult.routing } : {}),
+        ...(planResult.budgetWarning ? { budgetWarning: planResult.budgetWarning } : {}),
+        ...(planResult.cache ? { cache: planResult.cache } : {}),
         usage,
         modelDurationMs,
       };
@@ -721,6 +832,9 @@ export function createPlanNode(deps?: Partial<AgentGraphDeps>) {
       ...buildPlanFinalStep(currentIteration, finalOutput),
       purpose: 'plan',
       ...(planResult.model ? { model: planResult.model } : {}),
+      ...(planResult.routing ? { routing: planResult.routing } : {}),
+      ...(planResult.budgetWarning ? { budgetWarning: planResult.budgetWarning } : {}),
+      ...(planResult.cache ? { cache: planResult.cache } : {}),
       usage,
       modelDurationMs,
     };
@@ -1124,6 +1238,11 @@ function createValidateOutputNode(deps: Partial<AgentGraphDeps>) {
       breakdown: prepared.breakdown,
     });
     const fallbackSteps: GraphStep[] = [];
+    const cacheContext = await deps.resolveCacheContext?.({
+      stage: 'validate-output',
+      iteration,
+      hasTools: false,
+    });
     const startedAt = Date.now();
     const result = await planWithBudget(deps, 'validate-output', iteration, prepared, budgetCap => deps.planner!.plan(rawMessages, [], {
       model: deps.agentModel,
@@ -1131,6 +1250,9 @@ function createValidateOutputNode(deps: Partial<AgentGraphDeps>) {
       ...(deps.agentLlmOptions ?? {}),
       ...(budgetCap.maxTokens !== undefined ? { maxTokens: budgetCap.maxTokens } : {}),
       ...(budgetCap.hardBudgetTokens !== undefined ? { hardBudgetTokens: budgetCap.hardBudgetTokens } : {}),
+      ...(budgetCap.budgetContext ? { budgetContext: budgetCap.budgetContext } : {}),
+      outputSchema: schema,
+      ...(cacheContext ? { cacheContext } : {}),
       purpose: 'output_repair',
       signal: budgetCap.signal ?? deps.signal,
       ...(deps.prepareForModel ? {
@@ -1162,6 +1284,9 @@ function createValidateOutputNode(deps: Partial<AgentGraphDeps>) {
       purpose: 'output_repair',
       iteration,
       ...(result.model ? { model: result.model } : {}),
+      ...(result.routing ? { routing: result.routing } : {}),
+      ...(result.budgetWarning ? { budgetWarning: result.budgetWarning } : {}),
+      ...(result.cache ? { cache: result.cache } : {}),
       output: { type: 'final', output: repairedText },
       usage,
       modelDurationMs,

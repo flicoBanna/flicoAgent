@@ -12,7 +12,7 @@ This repository contains the framework source code and example pages. The framew
 - Environment-based configuration loading via `_ENV` or `__ENV`
 - Automatic discovery of business `dist/modules/**/*.module.js`, `dist/skills/**/*.skill.js`, and `dist/agents/**/*.agent.js`
 - Vue 3 + Vite multi-page builds with Nunjucks page templates
-- Configurable OpenAI-compatible LLM (with multimodal inputs, inference params, primary/fallback routing, and circuit breaker), structured Agent output (`outputSchema`), Embedding, full MCP protocol & reverse MCP Server, RAG/Wiki, Guardrails/PII redaction, cross-session long-term User Profile memory, OpenTelemetry GenAI observability & Prometheus metrics
+- Configurable OpenAI-compatible LLM (with multimodal inputs, inference params, task-aware smart routing & budget degradation, primary/fallback routing, and circuit breaker), isolated 3-layer caching (Response / Semantic / Embedding), per-task cost caps, structured Agent output (`outputSchema`), Embedding, full MCP protocol & reverse MCP Server, RAG/Wiki, Guardrails/PII redaction, cross-session long-term User Profile memory, OpenTelemetry GenAI observability & Prometheus metrics
 - Built-in File, MySQL, Redis, and Qdrant store drivers, plus Cron scheduled and HMAC-verified Webhook Agent triggers
 - `flico-agent-eval` offline regression evaluation CLI with LLM-as-a-Judge scoring, concurrent runs, multi-variant A/B comparison, baseline regression diff, and CI exit codes
 
@@ -292,6 +292,59 @@ Declare `outputSchema` (JSON Schema) and optional `maxOutputRetries` (default `2
 - **Full-Lifecycle Guardrails & PII Auto-Redaction**: Configure `output`, `toolOutput`, `toolInput`, and `pii` under `ai.guardrail` to block or mask sensitive content (phone numbers, national IDs, emails, Luhn-verified bank cards, API keys/tokens/private keys, and custom rules) with automatic SSE output buffering to prevent premature streaming leaks.
 - **Automatic Model Cost Estimation**: Configure `ai.llm.models.<name>.pricing` (or `ai.llm.pricing`) to compute per-step costs across primary/fallback models and expose `cost` in `RunResult`, `TraceRun`, `GET /api/ai/trace/:runId/usage`, and `POST /api/ai/chat`.
 - **Tenant Rate Limits & Daily Quotas**: Configure `ai.quota` (`default`/`scopes`/`keys`/`agents` + Memory/Redis counters) for QPS/RPM rate limits and daily token/cost caps (returning HTTP `429` with `Retry-After`), plus `GET /api/ai/quota` for scoped quota inspection. See [Output & Tool Guardrails, PII Redaction, Cost Accounting & Tenant Quotas](docs/agent-operations.en.md#output--tool-guardrails-pii-redaction-cost-accounting--tenant-quotas).
+
+### Intelligent Model Routing, Isolated 3-Layer Cache & Per-Task Cost Cap
+
+> **Optional / Opt-in (Disabled by Default)**: All three features are optional and can be omitted or explicitly disabled without affecting existing behavior:
+> - **Disable smart routing**: Omit `ai.llm.routing` (or set `routing: { strategy: 'ordered', budget: { enabled: false } }`) to keep the original `ai.llm.default -> fallbacks` order without task classification or budget-based model downgrade;
+> - **Disable caching**: Omit `ai.cache` (or set `cache: { enabled: false }`), disable individual layers (e.g. `semantic: { enabled: false }`), or pass `noCache: true` per request;
+> - **Disable per-task cost cap**: Omit `ai.runtime.maxCostPerTask` / `maxTokensPerTask` (as well as quota, Agent, and request `maxCost` / `maxTokens` fields) to skip per-task cost enforcement.
+
+- **Task-Aware Smart Routing (`ai.llm.routing.strategy: 'smart'`)**: Automatically classifies or accepts explicit `taskType`, selecting compatible models based on `capabilities`, `contextWindow`, and `pricing` (with optional overrides under `ai.llm.routing.tasks`):
+
+  | Task Type (`taskType`) | Default Routing Policy |
+  |---|---|
+  | Simple Q&A (`simple_qa`) | Low-cost compatible model (`tier: 'economy'` / lowest estimated cost) |
+  | Complex Reasoning (`complex_reasoning`) | High-capability reasoning model (`capabilities.reasoning` / `tier: 'reasoning'`) |
+  | Image Analysis (`image_analysis`) | Multimodal model (`capabilities.multimodal: true`) |
+  | KB Summarization (`kb_summary`) | Low-cost long-context model (`capabilities.longContext: true` or large `contextWindow`, cheapest first) |
+  | Data Extraction (`data_extraction`) | Strong structured-output model (`capabilities.structuredOutput`) |
+  | Budget Near Limit (`ai.llm.routing.budget`) | Triggers `downgrade`, `warn`, `downgrade_and_warn`, or `block` once utilization crosses `warningThresholdRatio` while preserving multimodal/tool compatibility |
+
+- **Isolated 3-Layer Caching (`ai.cache`)**: Supports **Model Response Cache (`response`)**, **Semantic Cache (`semantic`)**, and **Embedding Cache (`embedding`)** backed by in-memory LRU or Redis. Every layer is strictly partitioned across four isolation dimensions: **Tenant (`scope`) × Permission Fingerprint (roles/department/allowlists/`ragFilter`) × Model Version (`version || model`) × Knowledge Base Version (auto-bumped on RAG upsert/delete/rebuild/tagging)**, with admin APIs `GET /api/ai/cache/stats` and `POST /api/ai/cache/invalidate`.
+- **Per-Task Cost Cap**: Configure `maxCostPerTask` / `maxTokensPerTask` globally (`ai.runtime`), per quota (`ai.quota`), per Agent (`defineAgent`), or per request (`maxCost` / `maxTokens`). Effective caps take the strictest minimum (callers can only tighten, never loosen, admin caps), enforce pre-call checks with dynamic `maxTokens` clamping, carry across multi-turn loops, approval resumes, and delegated child runs, and fail fast with HTTP `429` (`TASK_COST_LIMIT_EXCEEDED`).
+
+```js
+// config/config.local.js snippet
+ai: {
+  llm: {
+    default: 'standard',
+    fallbacks: ['cheap', 'reasoning', 'vision', 'longctx_cheap', 'structured'],
+    routing: {
+      strategy: 'smart',
+      budget: { enabled: true, warningThresholdRatio: 0.8, action: 'downgrade_and_warn' },
+    },
+    models: {
+      cheap: { model: 'mini', version: 'v1', pricing: { inputPerMillion: 0.2, outputPerMillion: 0.4, currency: 'USD' }, capabilities: { tier: 'economy' } },
+      reasoning: { model: 'reasoner', version: 'v1', pricing: { inputPerMillion: 5, outputPerMillion: 15, currency: 'USD' }, capabilities: { reasoning: 'high', tier: 'reasoning' } },
+      vision: { model: 'vl', version: 'v1', pricing: { inputPerMillion: 2, outputPerMillion: 4, currency: 'USD' }, capabilities: { multimodal: true } },
+      longctx_cheap: { model: 'long-lite', version: 'v1', contextWindow: 128000, pricing: { inputPerMillion: 0.3, outputPerMillion: 0.6, currency: 'USD' }, capabilities: { longContext: true, tier: 'economy' } },
+      structured: { model: 'struct-pro', version: 'v1', pricing: { inputPerMillion: 1, outputPerMillion: 2, currency: 'USD' }, capabilities: { structuredOutput: 'high' } },
+    },
+  },
+  cache: {
+    enabled: true,
+    store: { driver: 'memory' }, // or { driver: 'redis', client }
+    response: { enabled: true, ttlMs: 300000 },
+    semantic: { enabled: true, ttlMs: 300000, similarityThreshold: 0.92 },
+    embedding: { enabled: true, ttlMs: 3600000 },
+  },
+  runtime: {
+    maxCostPerTask: 0.5,
+    maxTokensPerTask: 50000,
+  },
+}
+```
 
 ### Built-in Frontend Agent Studio (`/view/ai-studio`)
 

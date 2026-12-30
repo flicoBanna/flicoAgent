@@ -1,3 +1,4 @@
+import type { RoutingTaskType } from '../../config/bootstrap-options';
 import type { RagFilter } from '../rag/rag.interface';
 import type { AgentGraphExtension } from '../runtime/langgraph/agent.graph';
 
@@ -110,6 +111,21 @@ export interface AgentDefinition<TOutput = unknown> {
 
   /** 当前 Agent 强制附加的 RAG 元数据/ACL 过滤条件（与调用方 ragFilter 和全局 ACL 取交集）。 */
   ragFilter?: RagFilter;
+
+  /** 当前 Agent 对应的默认任务类型提示（用于智能模型路由） */
+  taskType?: RoutingTaskType;
+
+  /** 单次任务最大费用上限（超限时立即拦截后续模型调用） */
+  maxCostPerTask?: number;
+
+  /** maxCostPerTask 的别名 */
+  maxCostPerRun?: number;
+
+  /** 单次任务最大 Token 上限 */
+  maxTokensPerTask?: number;
+
+  /** maxTokensPerTask 的别名 */
+  maxTokensPerRun?: number;
 
   /** 当前 Agent 可直接委派的 Agent 注册名。 */
   delegates?: string[];

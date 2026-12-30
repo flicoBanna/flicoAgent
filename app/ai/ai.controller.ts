@@ -19,13 +19,17 @@ import {
   Res,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import type { RoutingTaskType } from '../config/bootstrap-options';
 import { ConfigService } from '../config/config.service';
 import { AccessControlService } from './access/access-control.service';
 import { isAgentLoopMode } from './agent/agent.interface';
 import { AgentScannerService } from './agent/agent-scanner.service';
+import { AiCacheService } from './cache/ai-cache.service';
+import type { CacheInvalidateFilter } from './cache/cache.interface';
 import {
   AgentConfigResponse,
   AgentRunAccess,
+  CacheLayerName,
   LlmChatResult,
   LlmMessage,
   RunResult,
@@ -61,6 +65,7 @@ import { LongTermMemoryService } from './memory/long-term-memory.service';
 import { ThreadService } from './memory/thread.service';
 import { TelemetryService } from './observability/telemetry.service';
 import { resolveRagOptions } from './rag/internal/load-rag-config';
+import { RetrieverService } from './rag/retriever.service';
 import {
   readLlmConfig,
   resolveCircuitBreakerConfig,
@@ -68,6 +73,11 @@ import {
   resolveLlmCandidates,
 } from './runtime/internal/load-llm-config';
 import { resolveMaxIterations, resolveToolConcurrency } from './runtime/internal/load-runtime-config';
+import type { RoutingBudgetContext } from './runtime/internal/model-routing';
+import {
+  resolveTaskCostBudgetConfig,
+  TaskCostBudgetTracker,
+} from './runtime/internal/task-cost-budget';
 import {
   formatRunSseEventId,
   parseSseResumeCursor,
@@ -115,11 +125,25 @@ const USER_ID_PATTERN = /^[a-zA-Z0-9_.:@-]{1,128}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SSE_HEARTBEAT_MS = 15_000;
 
+const VALID_TASK_TYPES = new Set<RoutingTaskType>([
+  'simple_qa',
+  'complex_reasoning',
+  'image_analysis',
+  'kb_summary',
+  'data_extraction',
+  'general',
+]);
+
 interface AgentRunRequest {
   agent?: unknown;
   input?: unknown;
   threadId?: unknown;
   userId?: unknown;
+  taskType?: unknown;
+  maxCost?: unknown;
+  maxTokens?: unknown;
+  noCache?: unknown;
+  cache?: unknown;
 }
 
 interface ChatRequest {
@@ -127,6 +151,20 @@ interface ChatRequest {
   messages?: unknown;
   model?: unknown;
   tools?: unknown;
+  taskType?: unknown;
+  maxCost?: unknown;
+  maxTokens?: unknown;
+  noCache?: unknown;
+  cache?: unknown;
+  outputSchema?: unknown;
+}
+
+interface CacheInvalidateRequest {
+  layer?: unknown;
+  tenant?: unknown;
+  permissionHash?: unknown;
+  modelVersion?: unknown;
+  kbVersion?: unknown;
 }
 
 interface ApprovalDecisionRequest {
@@ -134,7 +172,51 @@ interface ApprovalDecisionRequest {
   approved?: unknown;
 }
 
-function resolveAgentRun(body: AgentRunRequest): { agent: string; input: unknown; threadId?: string; userId?: string } {
+function parseOptionalTaskType(raw: unknown): RoutingTaskType | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string' || !VALID_TASK_TYPES.has(raw.trim() as RoutingTaskType)) {
+    throw new BadRequestException('Invalid taskType');
+  }
+  return raw.trim() as RoutingTaskType;
+}
+
+function parseOptionalPositiveNumber(raw: unknown, field: string): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    throw new BadRequestException(`Invalid ${field}`);
+  }
+  return raw;
+}
+
+function parseOptionalPositiveInt(raw: unknown, field: string): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) {
+    throw new BadRequestException(`Invalid ${field}`);
+  }
+  return raw;
+}
+
+function parseCacheBypass(noCache: unknown, cache: unknown): boolean {
+  if (noCache === true || cache === false) return true;
+  if (noCache !== undefined && typeof noCache !== 'boolean') {
+    throw new BadRequestException('Invalid noCache');
+  }
+  if (cache !== undefined && typeof cache !== 'boolean') {
+    throw new BadRequestException('Invalid cache');
+  }
+  return false;
+}
+
+function resolveAgentRun(body: AgentRunRequest): {
+  agent: string;
+  input: unknown;
+  threadId?: string;
+  userId?: string;
+  taskType?: RoutingTaskType;
+  maxCost?: number;
+  maxTokens?: number;
+  cacheBypass?: boolean;
+} {
   if (!body || typeof body !== 'object' || typeof body.agent !== 'string' || !body.agent.trim() || body.agent.trim().length > 128) {
     throw new BadRequestException('agent is required');
   }
@@ -155,11 +237,19 @@ function resolveAgentRun(body: AgentRunRequest): { agent: string; input: unknown
     }
     userId = body.userId.trim();
   }
+  const taskType = parseOptionalTaskType(body.taskType);
+  const maxCost = parseOptionalPositiveNumber(body.maxCost, 'maxCost');
+  const maxTokens = parseOptionalPositiveInt(body.maxTokens, 'maxTokens');
+  const cacheBypass = parseCacheBypass(body.noCache, body.cache);
   return {
     agent: body.agent.trim(),
     input: body.input,
     ...(threadId ? { threadId } : {}),
     ...(userId ? { userId } : {}),
+    ...(taskType ? { taskType } : {}),
+    ...(maxCost !== undefined ? { maxCost } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(cacheBypass ? { cacheBypass } : {}),
   };
 }
 
@@ -189,7 +279,16 @@ function resolveEffectiveRunAccess(
   return effective;
 }
 
-function resolveChatMessages(body: ChatRequest): { messages: LlmMessage[]; model?: string; tools?: unknown[] } {
+function resolveChatMessages(body: ChatRequest): {
+  messages: LlmMessage[];
+  model?: string;
+  tools?: unknown[];
+  taskType?: RoutingTaskType;
+  maxCost?: number;
+  maxTokens?: number;
+  cacheBypass?: boolean;
+  outputSchema?: Record<string, unknown>;
+} {
   if (!body || typeof body !== 'object') {
     throw new BadRequestException('Invalid chat request');
   }
@@ -203,6 +302,24 @@ function resolveChatMessages(body: ChatRequest): { messages: LlmMessage[]; model
   if (body.tools !== undefined && !Array.isArray(body.tools)) {
     throw new BadRequestException('Invalid tools');
   }
+  const taskType = parseOptionalTaskType(body.taskType);
+  const maxCost = parseOptionalPositiveNumber(body.maxCost, 'maxCost');
+  const maxTokens = parseOptionalPositiveInt(body.maxTokens, 'maxTokens');
+  const cacheBypass = parseCacheBypass(body.noCache, body.cache);
+  let outputSchema: Record<string, unknown> | undefined;
+  if (body.outputSchema !== undefined) {
+    if (!body.outputSchema || typeof body.outputSchema !== 'object' || Array.isArray(body.outputSchema)) {
+      throw new BadRequestException('Invalid outputSchema');
+    }
+    outputSchema = body.outputSchema as Record<string, unknown>;
+  }
+  const extras = {
+    ...(taskType ? { taskType } : {}),
+    ...(maxCost !== undefined ? { maxCost } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(cacheBypass ? { cacheBypass } : {}),
+    ...(outputSchema ? { outputSchema } : {}),
+  };
   if (Array.isArray(body.messages)) {
     if (body.messages.length === 0) {
       throw new BadRequestException('messages cannot be empty');
@@ -235,10 +352,10 @@ function resolveChatMessages(body: ChatRequest): { messages: LlmMessage[]; model
         throw new BadRequestException('Invalid message role');
       }
     }
-    return { messages: normalizedMessages, model, tools: body.tools as unknown[] | undefined };
+    return { messages: normalizedMessages, model, tools: body.tools as unknown[] | undefined, ...extras };
   }
   if (typeof body.message === 'string' && body.message.trim()) {
-    return { messages: [{ role: 'user', content: body.message }], model, tools: body.tools as unknown[] | undefined };
+    return { messages: [{ role: 'user', content: body.message }], model, tools: body.tools as unknown[] | undefined, ...extras };
   }
   if (Array.isArray(body.message) && body.message.length > 0) {
     try {
@@ -246,6 +363,7 @@ function resolveChatMessages(body: ChatRequest): { messages: LlmMessage[]; model
         messages: [{ role: 'user', content: validateUserContent(body.message) }],
         model,
         tools: body.tools as unknown[] | undefined,
+        ...extras,
       };
     } catch (error) {
       throw new BadRequestException(error instanceof Error ? error.message : 'Invalid message content');
@@ -286,7 +404,109 @@ export class AiController {
     @Optional() private readonly telemetry?: TelemetryService,
     @Optional() private readonly triggers?: TriggerService,
     @Optional() private readonly longTermMemory?: LongTermMemoryService,
+    @Optional() private readonly cacheService?: AiCacheService,
+    @Optional() private readonly retriever?: RetrieverService,
   ) {}
+
+  private async resolveChatRoutingAndTaskBudget(params: {
+    quotaCtx: { scope?: string; keyId?: string; userId?: string; accessQuota?: AgentRunAccess['quota'] };
+    messages?: LlmMessage[];
+    tools?: unknown[];
+    model?: string;
+    taskType?: RoutingTaskType;
+    outputSchema?: Record<string, unknown>;
+    promptEstimate: number;
+    requestedMaxCost?: number;
+    requestedMaxTokens?: number;
+  }): Promise<{ budgetContext?: RoutingBudgetContext; cappedMaxTokens?: number }> {
+    const quotaStatus = this.quotaService
+      ? await this.quotaService.getQuotaStatus(params.quotaCtx).catch(() => undefined)
+      : undefined;
+    const taskBudget = TaskCostBudgetTracker.createEffective({
+      config: this.configService,
+      quotaLimits: quotaStatus?.limits ?? params.quotaCtx.accessQuota,
+      requestLimits: {
+        maxCost: params.requestedMaxCost,
+        maxTokens: params.requestedMaxTokens,
+      },
+    });
+    const routedModel = !params.model && params.messages && typeof this.planner?.previewRoutingModel === 'function'
+      ? this.planner.previewRoutingModel(params.messages, params.tools ?? [], {
+        purpose: 'chat',
+        maxTokens: params.requestedMaxTokens,
+        taskType: params.taskType,
+        outputSchema: params.outputSchema,
+      })
+      : undefined;
+    const pricing = resolveModelPricing(this.configService, params.model ?? routedModel);
+    const taskEval = taskBudget?.assertBeforeCall({
+      estimatedPromptTokens: params.promptEstimate,
+      pricing,
+      requestedMaxTokens: params.requestedMaxTokens,
+    });
+
+    let dailyUtil = 0;
+    let dailySpent: number | undefined;
+    let dailyLimit: number | undefined;
+    if (quotaStatus?.enabled) {
+      const costLimit = quotaStatus.limits.dailyCost;
+      const tokenLimit = quotaStatus.limits.dailyTokens;
+      const costUsed = quotaStatus.used.cost + (quotaStatus.reserved?.cost ?? 0);
+      const tokenUsed = quotaStatus.used.tokens + (quotaStatus.reserved?.tokens ?? 0);
+      const costRatio = costLimit && costLimit > 0 ? costUsed / costLimit : 0;
+      const tokenRatio = tokenLimit && tokenLimit > 0 ? tokenUsed / tokenLimit : 0;
+      if (costRatio >= tokenRatio && costLimit) {
+        dailyUtil = costRatio;
+        dailySpent = costUsed;
+        dailyLimit = costLimit;
+      } else if (tokenLimit) {
+        dailyUtil = tokenRatio;
+        dailySpent = tokenUsed;
+        dailyLimit = tokenLimit;
+      }
+    }
+
+    const taskUtil = taskEval?.utilization ?? 0;
+    let budgetContext: RoutingBudgetContext | undefined;
+    if (taskUtil > 0 || dailyUtil > 0) {
+      const useTask = taskUtil >= dailyUtil && Boolean(taskEval);
+      budgetContext = useTask
+        ? {
+          utilization: taskEval!.utilization,
+          source: taskEval!.source,
+          spent: taskEval!.spent,
+          limit: taskEval!.limit,
+          currency: taskEval!.currency,
+          warningThresholdRatio: taskBudget?.warningRatio,
+          action: taskBudget?.nearLimitAction,
+        }
+        : {
+          utilization: dailyUtil,
+          source: 'daily_quota',
+          spent: dailySpent,
+          limit: dailyLimit,
+        };
+    }
+
+    return {
+      ...(budgetContext ? { budgetContext } : {}),
+      ...(taskEval?.cappedMaxTokens !== undefined ? { cappedMaxTokens: taskEval.cappedMaxTokens } : {}),
+    };
+  }
+
+  private async resolveChatCacheContext(access?: AgentRunAccess, bypass?: boolean) {
+    if (!this.cacheService?.isEnabled() || bypass) {
+      return bypass ? { bypass: true } : undefined;
+    }
+    const kbVersion = this.retriever
+      ? await this.retriever.getKnowledgeBaseVersion().catch(() => undefined)
+      : undefined;
+    return {
+      scope: access?.scope,
+      access,
+      ...(kbVersion ? { kbVersion } : {}),
+    };
+  }
 
   @Post('chat')
   async chat(@Body() body: ChatRequest, @Req() request?: Request): Promise<LlmChatResult> {
@@ -295,7 +515,9 @@ export class AiController {
     let budgetLease: { signal: AbortSignal; stop: () => void } | undefined;
     let settledActual: { tokens?: number; cost?: number } = {};
     try {
-      const { messages, model, tools } = resolveChatMessages(body);
+      const {
+        messages, model, tools, taskType, maxCost, maxTokens: reqMaxTokens, cacheBypass, outputSchema,
+      } = resolveChatMessages(body);
       const enrichedMessages = await this.enrichChatMessages(messages);
       const preparedMessages = this.inspectChatInputMessages(enrichedMessages);
       const access = request?.agentRunAccess;
@@ -316,6 +538,17 @@ export class AiController {
         (sum, m) => sum + Math.max(4, Math.ceil((typeof m.content === 'string' ? m.content.length : 120) / 3)),
         0,
       ));
+      const { budgetContext, cappedMaxTokens: taskCappedMaxTokens } = await this.resolveChatRoutingAndTaskBudget({
+        quotaCtx,
+        messages: preparedMessages.messages,
+        tools,
+        model,
+        taskType,
+        outputSchema,
+        promptEstimate,
+        requestedMaxCost: maxCost,
+        requestedMaxTokens: reqMaxTokens,
+      });
       let hardMode = Boolean(hardReservation);
       if (!hardReservation && this.quotaService) {
         const mode = await this.quotaService.resolveBudgetModeAsync(quotaCtx);
@@ -354,6 +587,10 @@ export class AiController {
         hardBudgetMaxTokens = remainingOutput;
       }
 
+      const effectiveMaxTokens = hardBudgetMaxTokens !== undefined && taskCappedMaxTokens !== undefined
+        ? Math.min(hardBudgetMaxTokens, taskCappedMaxTokens)
+        : (hardBudgetMaxTokens ?? taskCappedMaxTokens);
+      const cacheContext = await this.resolveChatCacheContext(access, cacheBypass);
       budgetLease = await this.quotaService?.maintainReservation(hardReservation);
       let result: LlmChatResult;
       let executedModel: string | undefined;
@@ -361,8 +598,12 @@ export class AiController {
         result = await this.planner.chat(preparedMessages.messages, {
           model,
           tools,
+          ...(taskType ? { taskType } : {}),
+          ...(outputSchema ? { outputSchema } : {}),
+          ...(budgetContext ? { budgetContext } : {}),
+          cacheContext,
           signal: budgetLease?.signal,
-          ...(hardBudgetMaxTokens !== undefined ? { maxTokens: hardBudgetMaxTokens } : {}),
+          ...(effectiveMaxTokens !== undefined ? { maxTokens: effectiveMaxTokens } : {}),
           ...(approvedTokens !== undefined ? { hardBudgetTokens: approvedTokens } : {}),
           onResolvedModel: (resolvedKey) => {
             executedModel = resolvedKey;
@@ -449,7 +690,9 @@ export class AiController {
       }
     };
     try {
-      const { messages, model, tools } = resolveChatMessages(body);
+      const {
+        messages, model, tools, taskType, maxCost, maxTokens: reqMaxTokens, cacheBypass, outputSchema,
+      } = resolveChatMessages(body);
       const enrichedMessages = await this.enrichChatMessages(messages);
       const preparedMessages = this.inspectChatInputMessages(enrichedMessages);
       const sseOptions = resolveSseStreamOptions(this.configService);
@@ -478,6 +721,17 @@ export class AiController {
         (sum, m) => sum + Math.max(4, Math.ceil((typeof m.content === 'string' ? m.content.length : 120) / 3)),
         0,
       ));
+      const { budgetContext, cappedMaxTokens: taskCappedMaxTokens } = await this.resolveChatRoutingAndTaskBudget({
+        quotaCtx,
+        messages: preparedMessages.messages,
+        tools,
+        model,
+        taskType,
+        outputSchema,
+        promptEstimate,
+        requestedMaxCost: maxCost,
+        requestedMaxTokens: reqMaxTokens,
+      });
       let hardMode = Boolean(hardReservation);
       if (!hardReservation && this.quotaService) {
         const mode = await this.quotaService.resolveBudgetModeAsync(quotaCtx);
@@ -536,27 +790,54 @@ export class AiController {
       };
       request?.on('aborted', onClientDisconnect);
 
+      const effectiveStreamMaxTokens = hardBudgetMaxTokens !== undefined && taskCappedMaxTokens !== undefined
+        ? Math.min(hardBudgetMaxTokens, taskCappedMaxTokens)
+        : (hardBudgetMaxTokens ?? taskCappedMaxTokens);
+      const streamCacheContext = await this.resolveChatCacheContext(access, cacheBypass);
       if (this.planner) {
         resolveLlmCandidates(this.configService, model);
-        sseWriterWithClose.init();
+        const ensureStreamInit = () => {
+          if (!response.headersSent) {
+            sseWriterWithClose.init();
+          }
+        };
+        let warningEmitted = false;
         try {
           let executedModel: string | undefined;
           let result = await this.planner.chatStream(preparedMessages.messages, {
             model,
             tools,
-            ...(hardBudgetMaxTokens !== undefined ? { maxTokens: hardBudgetMaxTokens } : {}),
+            ...(taskType ? { taskType } : {}),
+            ...(outputSchema ? { outputSchema } : {}),
+            ...(budgetContext ? { budgetContext } : {}),
+            cacheContext: streamCacheContext,
+            ...(effectiveStreamMaxTokens !== undefined ? { maxTokens: effectiveStreamMaxTokens } : {}),
             ...(approvedTokens !== undefined ? { hardBudgetTokens: approvedTokens } : {}),
             signal: budgetLease ? AbortSignal.any([streamAbort.signal, budgetLease.signal]) : streamAbort.signal,
             onResolvedModel: (resolvedKey) => {
               executedModel = resolvedKey;
             },
+            onRouting: async (decision) => {
+              if (
+                decision.budgetWarning
+                && decision.budgetAction !== 'block'
+                && !streamAbort.signal.aborted
+                && !sseWriterWithClose.isClosed()
+              ) {
+                ensureStreamInit();
+                warningEmitted = true;
+                await sseWriterWithClose.writeEvent('warning', decision.budgetWarning);
+              }
+            },
             onDelta: async (content) => {
               if (!bufferOutput && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+                ensureStreamInit();
                 await sseWriterWithClose.writeEvent('delta', { content });
               }
             },
             resetDelta: async () => {
               if (!bufferOutput && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+                ensureStreamInit();
                 await sseWriterWithClose.writeEvent('delta_reset', {});
               }
             },
@@ -566,7 +847,12 @@ export class AiController {
           const pricing = resolveModelPricing(this.configService, actualModel);
           const cost = result.usage && pricing ? calculateUsageCost(result.usage, pricing) : undefined;
           if (cost) result = { ...result, cost };
+          if (!warningEmitted && result.budgetWarning && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+            ensureStreamInit();
+            await sseWriterWithClose.writeEvent('warning', result.budgetWarning);
+          }
           if (bufferOutput && result.output && !streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+            ensureStreamInit();
             await sseWriterWithClose.writeEvent('delta', { content: result.output });
           }
           settledActual = { tokens: result.usage?.totalTokens, cost: cost?.totalCost };
@@ -584,16 +870,22 @@ export class AiController {
             outputPreview: result.output,
           });
           if (!streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
+            ensureStreamInit();
             await sseWriterWithClose.writeEvent('done', { output: result.output });
           }
-        } catch {
+        } catch (err) {
+          if (!response.headersSent) {
+            throw err;
+          }
           if (!streamAbort.signal.aborted && !sseWriterWithClose.isClosed()) {
             await sseWriterWithClose.writeEvent('error', { success: false, message: 'Chat stream failed', code: 500 });
           }
         } finally {
           await releaseReservation();
           request?.off('aborted', onClientDisconnect);
-          await sseWriterWithClose.flushAndEnd();
+          if (response.headersSent) {
+            await sseWriterWithClose.flushAndEnd();
+          }
         }
         return;
       }
@@ -706,9 +998,14 @@ export class AiController {
     @Body() body: AgentRunRequest,
     @Req() request?: Request,
   ): Promise<{ success: true; data: RunResult }> {
-    const { agent, input, threadId, userId } = resolveAgentRun(body);
+    const { agent, input, threadId, userId, taskType, maxCost, maxTokens, cacheBypass } = resolveAgentRun(body);
     const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId, request);
-    const result = await this.orchestrator.run(agent, input, undefined, threadId, effectiveAccess);
+    const result = await this.orchestrator.run(agent, input, undefined, threadId, effectiveAccess, undefined, {
+      ...(taskType ? { taskType } : {}),
+      ...(maxCost !== undefined ? { maxCost } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+      ...(cacheBypass ? { cacheBypass } : {}),
+    });
     return { success: true, data: result };
   }
 
@@ -718,7 +1015,7 @@ export class AiController {
     @Res() response: Response,
     @Req() request?: Request,
   ): Promise<void> {
-    const { agent, input, threadId, userId } = resolveAgentRun(body);
+    const { agent, input, threadId, userId, taskType, maxCost, maxTokens, cacheBypass } = resolveAgentRun(body);
     const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId, request);
     let activeRunId: string | undefined;
     const streamAbort = new AbortController();
@@ -768,6 +1065,10 @@ export class AiController {
           await writer.writeEvent('delta_reset', {});
           return;
         }
+        if (event.type === 'warning') {
+          await writer.writeEvent('warning', event.warning);
+          return;
+        }
         if (event.type === 'status') {
           await writer.writeEvent('status', {
             status: event.status,
@@ -778,7 +1079,12 @@ export class AiController {
         }
         stepSeq = typeof event.sequence === 'number' ? event.sequence : stepSeq + 1;
         await writer.writeEvent('step', event.step, { id: String(stepSeq) });
-      }, threadId, effectiveAccess, streamAbort.signal);
+      }, threadId, effectiveAccess, streamAbort.signal, {
+        ...(taskType ? { taskType } : {}),
+        ...(maxCost !== undefined ? { maxCost } : {}),
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(cacheBypass ? { cacheBypass } : {}),
+      });
 
       if (streamAbort.signal.aborted || writer.isClosed()) {
         return;
@@ -813,9 +1119,17 @@ export class AiController {
     @Body() body: AgentRunRequest,
     @Req() request?: Request,
   ) {
-    const { agent, input, threadId, userId } = resolveAgentRun(body);
+    const { agent, input, threadId, userId, taskType, maxCost, maxTokens, cacheBypass } = resolveAgentRun(body);
     const effectiveAccess = resolveEffectiveRunAccess(request?.agentRunAccess, userId, request);
-    const data = await this.orchestrator.submit(agent, input, threadId, effectiveAccess);
+    const runOptions = (taskType || maxCost !== undefined || maxTokens !== undefined || cacheBypass)
+      ? {
+        ...(taskType ? { taskType } : {}),
+        ...(maxCost !== undefined ? { maxCost } : {}),
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(cacheBypass ? { cacheBypass } : {}),
+      }
+      : undefined;
+    const data = await this.orchestrator.submit(agent, input, threadId, effectiveAccess, runOptions);
     return { success: true as const, data };
   }
 
@@ -1281,10 +1595,58 @@ export class AiController {
       throw new ForbiddenException('仅管理员可查看进程模型统计');
     }
     const routing = readLlmConfig(this.configService)?.routing;
+    const cacheStats = this.cacheService ? await this.cacheService.getStats() : undefined;
     return { success: true, data: {
-      strategy: routing?.strategy ?? 'ordered', byPurpose: routing?.byPurpose ?? {},
+      strategy: routing?.strategy ?? 'ordered',
+      byPurpose: routing?.byPurpose ?? {},
+      ...(routing?.tasks ? { tasks: Object.keys(routing.tasks) } : {}),
+      ...(routing?.budget ? { budget: routing.budget } : {}),
       items: this.planner?.getModelStats() ?? [],
+      ...(cacheStats ? { cache: cacheStats } : {}),
     } };
+  }
+
+  @Get('cache/stats')
+  async getCacheStats(@Req() request: Request) {
+    if (!request.agentRunAccess?.admin && (request.agentRunAccess || !await this.accessControl?.isLocalAdminBypassAllowed(request))) {
+      throw new ForbiddenException('仅管理员可查看缓存统计');
+    }
+    const data = this.cacheService
+      ? await this.cacheService.getStats()
+      : {
+        enabled: false,
+        driver: 'memory' as const,
+        response: { enabled: false, hits: 0, misses: 0, hitRate: 0, entries: 0, sets: 0, evictions: 0, invalidations: 0, estimatedSavedCost: 0, savedCalls: 0 },
+        semantic: { enabled: false, hits: 0, misses: 0, hitRate: 0, entries: 0, sets: 0, evictions: 0, invalidations: 0, estimatedSavedCost: 0, savedCalls: 0 },
+        embedding: { enabled: false, hits: 0, misses: 0, hitRate: 0, entries: 0, sets: 0, evictions: 0, invalidations: 0, estimatedSavedCost: 0, savedCalls: 0 },
+      };
+    return { success: true, data };
+  }
+
+  @Post('cache/invalidate')
+  @HttpCode(HttpStatus.OK)
+  async invalidateCache(@Body() body: CacheInvalidateRequest, @Req() request: Request) {
+    if (!request.agentRunAccess?.admin && (request.agentRunAccess || !await this.accessControl?.isLocalAdminBypassAllowed(request))) {
+      throw new ForbiddenException('仅管理员可执行缓存失效操作');
+    }
+    const filter: CacheInvalidateFilter = {};
+    if (body && typeof body === 'object') {
+      if (body.layer !== undefined) {
+        const validLayers = new Set<CacheLayerName | 'all'>(['all', 'response', 'semantic', 'embedding']);
+        if (typeof body.layer !== 'string' || !validLayers.has(body.layer as CacheLayerName | 'all')) {
+          throw new BadRequestException('Invalid cache layer');
+        }
+        filter.layer = body.layer as CacheLayerName | 'all';
+      }
+      if (typeof body.tenant === 'string' && body.tenant.trim()) filter.tenant = body.tenant.trim();
+      if (typeof body.permissionHash === 'string' && body.permissionHash.trim()) filter.permissionHash = body.permissionHash.trim();
+      if (typeof body.modelVersion === 'string' && body.modelVersion.trim()) filter.modelVersion = body.modelVersion.trim();
+      if (typeof body.kbVersion === 'string' && body.kbVersion.trim()) filter.kbVersion = body.kbVersion.trim();
+    }
+    const removed = this.cacheService
+      ? await this.cacheService.invalidate(filter)
+      : { response: 0, semantic: 0, embedding: 0 };
+    return { success: true, data: { removed } };
   }
 
   @Get('agent/config')
@@ -1378,8 +1740,32 @@ export class AiController {
         models: modelNames(llm?.models),
         ...(llmFallbacks.length ? { fallbacks: llmFallbacks } : {}),
         ...(pricingModels.length ? { pricingModels } : {}),
+        ...(llmConfig?.routing ? {
+          routing: {
+            strategy: llmConfig.routing.strategy ?? 'ordered',
+            ...(llmConfig.routing.byPurpose ? { byPurpose: llmConfig.routing.byPurpose } : {}),
+            ...(llmConfig.routing.tasks ? { tasks: Object.keys(llmConfig.routing.tasks) } : {}),
+            ...(llmConfig.routing.budget ? {
+              budget: {
+                enabled: llmConfig.routing.budget.enabled !== false,
+                warningThresholdRatio: llmConfig.routing.budget.warningThresholdRatio ?? 0.8,
+                action: llmConfig.routing.budget.action ?? 'downgrade_and_warn',
+                ...(llmConfig.routing.budget.downgradeModels ? { downgradeModels: llmConfig.routing.budget.downgradeModels } : {}),
+              },
+            } : {}),
+          },
+        } : {}),
         ...(llmCircuitBreaker ? { circuitBreaker: llmCircuitBreaker } : {}),
       },
+      ...(this.cacheService?.isEnabled() ? {
+        cache: this.cacheService.getPublicConfigSummary(),
+      } : {}),
+      ...(() => {
+        const taskBudgetCfg = resolveTaskCostBudgetConfig(this.configService);
+        return taskBudgetCfg.maxCostPerTask !== undefined || taskBudgetCfg.maxTokensPerTask !== undefined
+          ? { taskCostBudget: taskBudgetCfg }
+          : {};
+      })(),
       embedding: {
         default: defaultEmbedding,
         models: modelNames(embedding?.models),

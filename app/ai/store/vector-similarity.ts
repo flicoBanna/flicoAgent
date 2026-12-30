@@ -1,6 +1,6 @@
 import type { VectorRecord, VectorQueryResult } from './store.interface';
 
-function cosineSimilarity(a: number[], b: number[]): number {
+export function cosineSimilarity(a: number[], b: number[]): number {
   if (!b || a.length !== b.length) return 0;
 
   let dotProduct = 0;

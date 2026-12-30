@@ -9,7 +9,7 @@ const TERMINAL_STATUSES = new Set<RunStatus>(['succeeded', 'failed', 'cancelled'
 /** 供订阅方消费的运行事件，包含可用于断线续传的可选 ID。 */
 export interface RunSubscriptionEvent {
   id?: string;
-  event: 'start' | 'step' | 'status' | 'done';
+  event: 'start' | 'step' | 'status' | 'warning' | 'done';
   data: unknown;
 }
 

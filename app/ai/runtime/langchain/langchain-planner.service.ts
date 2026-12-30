@@ -10,15 +10,21 @@ import {
   ToolMessage,
 } from '@langchain/core/messages';
 import type { StructuredTool } from '@langchain/core/tools';
-import type { LlmGenerationOptions } from '../../../config/bootstrap-options';
+import type { LlmGenerationOptions, RoutingTaskType } from '../../../config/bootstrap-options';
 import { ConfigService } from '../../../config/config.service';
+import { AiCacheService } from '../../cache/ai-cache.service';
+import type { CacheIsolationInput } from '../../cache/cache.interface';
+import { resolveModelVersion } from '../../cache/isolation';
 import type {
+  BudgetAlert,
+  CacheHitInfo,
   CostEstimate,
   LlmAssistantMessage,
   LlmChatResult,
   LlmFallbackEvent,
   LlmMessage,
   ModelCallPurpose,
+  RoutingDecision,
   TokenUsage,
 } from '../../contracts';
 import {
@@ -43,7 +49,11 @@ import {
   resolveLlmCandidates,
   type ResolvedLlm,
 } from '../internal/load-llm-config';
-import { orderModels } from '../internal/model-routing';
+import {
+  BudgetNearLimitException,
+  resolveRoutingDecision,
+  type RoutingBudgetContext,
+} from '../internal/model-routing';
 import { toLangChainMultimodalContent } from '../internal/multimodal';
 
 /**
@@ -76,6 +86,12 @@ export interface LangChainPlanResult {
   model?: string;
   /** 本次规划期间发生的模型切换事件（无切换时缺省） */
   fallbacks?: LlmFallbackEvent[];
+  /** 本次规划的模型智能路由决策 */
+  routing?: RoutingDecision;
+  /** 本次规划触发的预算接近上限提示/降级信息 */
+  budgetWarning?: BudgetAlert;
+  /** 本次规划的缓存命中信息 */
+  cache?: CacheHitInfo;
   /** 明确标识由 LangChain 规划器驱动 */
   planner: 'langchain';
 }
@@ -101,14 +117,27 @@ export interface CandidateModelAdaptation<TTool = StructuredTool> {
   breakdown?: ContextBudgetBreakdown;
 }
 
+export interface PlannerCacheOptions extends CacheIsolationInput {
+  /** 单次请求强制跳过缓存 */
+  bypass?: boolean;
+  /** 是否允许命中/写入语义缓存 */
+  allowSemantic?: boolean;
+}
+
 export interface LangChainPlanOptions extends LlmGenerationOptions {
   model?: string;
   fallbacks?: string[];
   purpose?: ModelCallPurpose;
+  taskType?: RoutingTaskType;
+  outputSchema?: Record<string, unknown>;
+  hasKnowledgeContext?: boolean;
+  budgetContext?: RoutingBudgetContext;
+  cacheContext?: PlannerCacheOptions;
   signal?: AbortSignal;
   onDelta?: (content: string) => void | Promise<void>;
   resetDelta?: () => void | Promise<void>;
   onFallback?: (event: LlmFallbackEvent) => void | Promise<void>;
+  onRouting?: (decision: RoutingDecision) => void | Promise<void>;
   onUsage?: ModelUsageListener;
   /** 硬预算批准的本次调用总 Token 上限（切备后按候选模型重算剩余输出 maxTokens，不足 1 时拒绝执行） */
   hardBudgetTokens?: number;
@@ -124,11 +153,17 @@ export interface ResilientChatOptions extends LlmGenerationOptions {
   model?: string;
   fallbacks?: string[];
   purpose?: ModelCallPurpose;
+  taskType?: RoutingTaskType;
+  outputSchema?: Record<string, unknown>;
+  hasKnowledgeContext?: boolean;
+  budgetContext?: RoutingBudgetContext;
+  cacheContext?: PlannerCacheOptions;
   tools?: unknown[];
   signal?: AbortSignal;
   /** 硬预算批准的本次调用总 Token 上限（切备后按候选模型重算剩余输出 maxTokens，不足 1 时拒绝执行） */
   hardBudgetTokens?: number;
   onFallback?: (event: LlmFallbackEvent) => void | Promise<void>;
+  onRouting?: (decision: RoutingDecision) => void | Promise<void>;
   /** 回调通知本次实际命中的模型注册名与切备轨迹，供上层按真实模型计价与可观测记录 */
   onResolvedModel?: (modelKey: string, fallbacks: LlmFallbackEvent[]) => void;
   onUsage?: ModelUsageListener;
@@ -172,8 +207,14 @@ interface ResilienceRunOptions extends LlmGenerationOptions {
   messages: LlmMessage[];
   tools: unknown[];
   purpose?: ModelCallPurpose;
+  taskType?: RoutingTaskType;
+  outputSchema?: Record<string, unknown>;
+  hasKnowledgeContext?: boolean;
+  budgetContext?: RoutingBudgetContext;
   model?: string;
   fallbacks?: string[];
+  preResolvedCandidates?: string[];
+  preResolvedPrimary?: string;
   signal?: AbortSignal;
   resetDelta?: () => void | Promise<void>;
   onFallback?: (event: LlmFallbackEvent) => void | Promise<void>;
@@ -322,8 +363,100 @@ export class LangChainPlannerService {
   constructor(
     private readonly config: ConfigService,
     @Optional() circuitBreaker?: LlmCircuitBreakerService,
+    @Optional() private readonly cacheService?: AiCacheService,
   ) {
     this.circuitBreaker = circuitBreaker ?? new LlmCircuitBreakerService();
+  }
+
+  /** 获取关联的缓存服务实例 */
+  getCacheService(): AiCacheService | undefined {
+    return this.cacheService;
+  }
+
+  private evaluateRoute(
+    messages: LlmMessage[],
+    tools: unknown[],
+    options: {
+      model?: string;
+      fallbacks?: string[];
+      purpose?: ModelCallPurpose;
+      maxTokens?: number;
+      taskType?: RoutingTaskType;
+      outputSchema?: Record<string, unknown>;
+      hasKnowledgeContext?: boolean;
+      budgetContext?: RoutingBudgetContext;
+    },
+  ) {
+    const chain = resolveLlmCandidates(this.config, options.model, options.fallbacks);
+    const evaluated = resolveRoutingDecision(
+      this.config,
+      chain.candidates,
+      messages,
+      tools,
+      {
+        model: options.model,
+        purpose: options.purpose,
+        maxTokens: options.maxTokens,
+        taskType: options.taskType,
+        outputSchema: options.outputSchema,
+        hasKnowledgeContext: options.hasKnowledgeContext,
+        budgetContext: options.budgetContext,
+      },
+      this.stats,
+    );
+    return { primary: chain.primary, ...evaluated };
+  }
+
+  /** 预评估本次请求的智能路由目标模型（用于单次任务成本前置预算评估，避免误按默认昂贵模型定价） */
+  previewRoutingModel(
+    messages: LlmMessage[],
+    tools: unknown[],
+    options: {
+      model?: string;
+      fallbacks?: string[];
+      purpose?: ModelCallPurpose;
+      maxTokens?: number;
+      taskType?: RoutingTaskType;
+      outputSchema?: Record<string, unknown>;
+      hasKnowledgeContext?: boolean;
+    },
+  ): string | undefined {
+    return this.tryEvaluateRoute(messages, tools, options)?.decision.selectedModel;
+  }
+
+  private tryEvaluateRoute(
+    messages: LlmMessage[],
+    tools: unknown[],
+    options: {
+      model?: string;
+      fallbacks?: string[];
+      purpose?: ModelCallPurpose;
+      maxTokens?: number;
+      taskType?: RoutingTaskType;
+      outputSchema?: Record<string, unknown>;
+      hasKnowledgeContext?: boolean;
+      budgetContext?: RoutingBudgetContext;
+    },
+  ) {
+    try {
+      return this.evaluateRoute(messages, tools, options);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveEffectiveTemperature(modelKey: string, overrideTemp?: number): number {
+    const llm = readLlmConfig(this.config);
+    return overrideTemp ?? llm?.models?.[modelKey]?.temperature ?? llm?.temperature ?? 0;
+  }
+
+  private buildCacheIsolation(modelKey: string, cacheContext?: PlannerCacheOptions) {
+    if (!this.cacheService) return undefined;
+    return this.cacheService.buildIsolationContext({
+      ...cacheContext,
+      modelKey,
+      modelVersion: cacheContext?.modelVersion ?? resolveModelVersion(this.config, modelKey),
+    });
   }
 
   /** 获取关联的熔断器服务实例 */
@@ -504,8 +637,86 @@ export class LangChainPlannerService {
     options: LangChainPlanOptions = {},
   ): Promise<LangChainPlanResult> {
     const startedAt = Date.now();
+    const purpose = options.purpose ?? 'plan';
+    const route = this.tryEvaluateRoute(messages, tools, { ...options, purpose });
+    if (route) {
+      if (options.onRouting) {
+        await options.onRouting(route.decision);
+      }
+      if (route.blockedByBudget && route.decision.budgetWarning) {
+        throw new BudgetNearLimitException(route.decision.budgetWarning);
+      }
+    }
+
+    const canUseCache = Boolean(route && this.cacheService?.isEnabled()) && !options.cacheContext?.bypass;
+    if (canUseCache && this.cacheService && route) {
+      const targetModel = route.decision.selectedModel;
+      const isolation = this.buildCacheIsolation(targetModel, options.cacheContext)!;
+      const effectiveTemp = this.resolveEffectiveTemperature(targetModel, options.temperature);
+      const lookup = await this.cacheService.lookupResponse({
+        isolation,
+        messages,
+        purpose,
+        tools,
+        outputSchema: options.outputSchema,
+        temperature: effectiveTemp,
+        topP: options.topP,
+        maxTokens: options.maxTokens,
+        allowSemantic: options.cacheContext?.allowSemantic ?? tools.length === 0,
+      });
+      if (lookup.hit && lookup.response) {
+        const cached = lookup.response;
+        const cacheInfo: CacheHitInfo = {
+          hit: true,
+          layer: lookup.layer,
+          key: lookup.key,
+          ...(lookup.similarity !== undefined ? { similarity: lookup.similarity } : {}),
+          ...(cached.cost?.totalCost !== undefined ? { savedCost: cached.cost.totalCost } : {}),
+          isolation: lookup.isolation,
+        };
+        if (cached.output && options.onDelta && !cached.message?.tool_calls?.length) {
+          await options.onDelta(cached.output);
+        }
+        const cachedResponse: LlmAssistantMessage = cached.message ?? {
+          role: 'assistant',
+          content: cached.output,
+        };
+        if (cachedResponse.tool_calls?.length) {
+          const toolCalls = this.formatToolCalls(cachedResponse.tool_calls.map(call => ({
+            id: call.id,
+            name: call.function.name,
+            args: call.function.arguments,
+          })));
+          return {
+            toolCalls,
+            response: cachedResponse,
+            model: cached.model,
+            routing: route.decision,
+            ...(route.decision.budgetWarning ? { budgetWarning: route.decision.budgetWarning } : {}),
+            cache: cacheInfo,
+            planner: 'langchain',
+          };
+        }
+        return {
+          finalAnswer: cached.output,
+          response: cachedResponse,
+          model: cached.model,
+          routing: route.decision,
+          ...(route.decision.budgetWarning ? { budgetWarning: route.decision.budgetWarning } : {}),
+          cache: cacheInfo,
+          planner: 'langchain',
+        };
+      }
+    }
+
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
-      { ...options, purpose: options.purpose ?? 'plan', messages, tools },
+      {
+        ...options,
+        purpose,
+        messages,
+        tools,
+        ...(route ? { preResolvedCandidates: route.candidates, preResolvedPrimary: route.primary } : {}),
+      },
       async (resolved, attemptSignal, callbacks) => {
         const adapted = this.adaptCandidatePlanInput(resolved, messages, tools, options);
         const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
@@ -524,8 +735,8 @@ export class LangChainPlannerService {
     );
 
     const durationMs = Math.max(0, Date.now() - startedAt);
-    await this.emitUsageRecord(
-      options.purpose ?? 'plan',
+    const planCost = await this.emitUsageRecord(
+      purpose,
       modelKey,
       value.usage,
       durationMs,
@@ -533,23 +744,108 @@ export class LangChainPlannerService {
       options.onUsage,
     );
 
+    let cacheMissInfo: CacheHitInfo | undefined;
+    if (canUseCache && this.cacheService) {
+      const actualIsolation = this.buildCacheIsolation(modelKey, options.cacheContext)!;
+      const effectiveTemp = this.resolveEffectiveTemperature(modelKey, options.temperature);
+      await this.cacheService.storeResponse({
+        isolation: actualIsolation,
+        messages,
+        purpose,
+        tools,
+        outputSchema: options.outputSchema,
+        temperature: effectiveTemp,
+        topP: options.topP,
+        maxTokens: options.maxTokens,
+        allowSemantic: options.cacheContext?.allowSemantic ?? tools.length === 0,
+        hasToolCalls: Boolean(value.toolCalls?.length),
+        response: {
+          output: value.finalAnswer ?? value.response?.content ?? '',
+          message: value.response,
+          model: modelKey,
+          ...(value.usage ? { usage: value.usage } : {}),
+          ...(planCost ? { cost: planCost } : {}),
+          createdAt: Date.now(),
+        },
+      }).catch(() => undefined);
+      cacheMissInfo = { hit: false, isolation: actualIsolation };
+    }
+
     return {
       ...value,
       model: modelKey,
       ...(fallbacks.length ? { fallbacks } : {}),
+      ...(route ? { routing: route.decision } : {}),
+      ...(route?.decision.budgetWarning ? { budgetWarning: route.decision.budgetWarning } : {}),
+      ...(cacheMissInfo ? { cache: cacheMissInfo } : {}),
     };
   }
 
   /**
-   * 弹性纯对话调用（供 POST /api/ai/chat 复用同一套参数、超时、Fallback 与熔断能力）
+   * 弹性纯对话调用（供 POST /api/ai/chat 复用同一套参数、智能路由、缓存、超时、Fallback 与熔断能力）
    */
   async chat(
     messages: LlmMessage[],
     options: ResilientChatOptions = {},
   ): Promise<LlmChatResult> {
     const startedAt = Date.now();
+    const purpose = options.purpose ?? 'chat';
+    const tools = options.tools ?? [];
+    const route = this.tryEvaluateRoute(messages, tools, { ...options, purpose });
+    if (route) {
+      if (options.onRouting) {
+        await options.onRouting(route.decision);
+      }
+      if (route.blockedByBudget && route.decision.budgetWarning) {
+        throw new BudgetNearLimitException(route.decision.budgetWarning);
+      }
+    }
+
+    const canUseCache = Boolean(route && this.cacheService?.isEnabled()) && !options.cacheContext?.bypass;
+    if (canUseCache && this.cacheService && route) {
+      const targetModel = route.decision.selectedModel;
+      const isolation = this.buildCacheIsolation(targetModel, options.cacheContext)!;
+      const effectiveTemp = this.resolveEffectiveTemperature(targetModel, options.temperature);
+      const lookup = await this.cacheService.lookupResponse({
+        isolation,
+        messages,
+        purpose,
+        tools,
+        outputSchema: options.outputSchema,
+        temperature: effectiveTemp,
+        topP: options.topP,
+        maxTokens: options.maxTokens,
+        allowSemantic: options.cacheContext?.allowSemantic ?? tools.length === 0,
+      });
+      if (lookup.hit && lookup.response) {
+        const cached = lookup.response;
+        options.onResolvedModel?.(cached.model, []);
+        return {
+          output: cached.output,
+          ...(cached.message ? { message: cached.message } : { message: { role: 'assistant', content: cached.output } }),
+          model: cached.model,
+          routing: route.decision,
+          ...(route.decision.budgetWarning ? { budgetWarning: route.decision.budgetWarning } : {}),
+          cache: {
+            hit: true,
+            layer: lookup.layer,
+            key: lookup.key,
+            ...(lookup.similarity !== undefined ? { similarity: lookup.similarity } : {}),
+            ...(cached.cost?.totalCost !== undefined ? { savedCost: cached.cost.totalCost } : {}),
+            isolation: lookup.isolation,
+          },
+        };
+      }
+    }
+
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
-      { ...options, messages, tools: options.tools ?? [] },
+      {
+        ...options,
+        purpose,
+        messages,
+        tools,
+        ...(route ? { preResolvedCandidates: route.candidates, preResolvedPrimary: route.primary } : {}),
+      },
       async (resolved, attemptSignal) => {
         const adapted = this.adaptCandidateChatInput(resolved, messages, options);
         const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
@@ -600,18 +896,49 @@ export class LangChainPlannerService {
     options.onResolvedModel?.(modelKey, fallbacks);
     const chatDurationMs = Math.max(0, Date.now() - startedAt);
     const chatCost = await this.emitUsageRecord(
-      options.purpose ?? 'chat',
+      purpose,
       modelKey,
       value.usage,
       chatDurationMs,
       fallbacks,
       options.onUsage,
     );
+
+    let cacheMissInfo: CacheHitInfo | undefined;
+    if (canUseCache && this.cacheService) {
+      const actualIsolation = this.buildCacheIsolation(modelKey, options.cacheContext)!;
+      const effectiveTemp = this.resolveEffectiveTemperature(modelKey, options.temperature);
+      await this.cacheService.storeResponse({
+        isolation: actualIsolation,
+        messages,
+        purpose,
+        tools,
+        outputSchema: options.outputSchema,
+        temperature: effectiveTemp,
+        topP: options.topP,
+        maxTokens: options.maxTokens,
+        allowSemantic: options.cacheContext?.allowSemantic ?? tools.length === 0,
+        hasToolCalls: Boolean(value.message?.tool_calls?.length),
+        response: {
+          output: value.output,
+          message: value.message,
+          model: value.model ?? modelKey,
+          ...(value.usage ? { usage: value.usage } : {}),
+          ...(chatCost ? { cost: chatCost } : {}),
+          createdAt: Date.now(),
+        },
+      }).catch(() => undefined);
+      cacheMissInfo = { hit: false, isolation: actualIsolation };
+    }
+
     return {
       ...value,
       model: value.model ?? modelKey,
       ...(fallbacks.length && !value.fallbacks ? { fallbacks } : {}),
       ...(chatCost && !value.cost ? { cost: chatCost } : {}),
+      ...(route ? { routing: route.decision } : {}),
+      ...(route?.decision.budgetWarning ? { budgetWarning: route.decision.budgetWarning } : {}),
+      ...(cacheMissInfo ? { cache: cacheMissInfo } : {}),
     };
   }
 
@@ -623,8 +950,66 @@ export class LangChainPlannerService {
     options: ResilientChatStreamOptions = {},
   ): Promise<LlmChatResult> {
     const startedAt = Date.now();
+    const purpose = options.purpose ?? 'chat';
+    const tools = options.tools ?? [];
+    const route = this.tryEvaluateRoute(messages, tools, { ...options, purpose });
+    if (route) {
+      if (options.onRouting) {
+        await options.onRouting(route.decision);
+      }
+      if (route.blockedByBudget && route.decision.budgetWarning) {
+        throw new BudgetNearLimitException(route.decision.budgetWarning);
+      }
+    }
+
+    const canUseCache = Boolean(route && this.cacheService?.isEnabled()) && !options.cacheContext?.bypass;
+    if (canUseCache && this.cacheService && route) {
+      const targetModel = route.decision.selectedModel;
+      const isolation = this.buildCacheIsolation(targetModel, options.cacheContext)!;
+      const effectiveTemp = this.resolveEffectiveTemperature(targetModel, options.temperature);
+      const lookup = await this.cacheService.lookupResponse({
+        isolation,
+        messages,
+        purpose,
+        tools,
+        outputSchema: options.outputSchema,
+        temperature: effectiveTemp,
+        topP: options.topP,
+        maxTokens: options.maxTokens,
+        allowSemantic: options.cacheContext?.allowSemantic ?? tools.length === 0,
+      });
+      if (lookup.hit && lookup.response) {
+        const cached = lookup.response;
+        if (cached.output && options.onDelta) {
+          await options.onDelta(cached.output);
+        }
+        options.onResolvedModel?.(cached.model, []);
+        return {
+          output: cached.output,
+          ...(cached.message ? { message: cached.message } : { message: { role: 'assistant', content: cached.output } }),
+          model: cached.model,
+          routing: route.decision,
+          ...(route.decision.budgetWarning ? { budgetWarning: route.decision.budgetWarning } : {}),
+          cache: {
+            hit: true,
+            layer: lookup.layer,
+            key: lookup.key,
+            ...(lookup.similarity !== undefined ? { similarity: lookup.similarity } : {}),
+            ...(cached.cost?.totalCost !== undefined ? { savedCost: cached.cost.totalCost } : {}),
+            isolation: lookup.isolation,
+          },
+        };
+      }
+    }
+
     const { value, modelKey, fallbacks } = await this.executeWithResilience(
-      { ...options, messages, tools: options.tools ?? [] },
+      {
+        ...options,
+        purpose,
+        messages,
+        tools,
+        ...(route ? { preResolvedCandidates: route.candidates, preResolvedPrimary: route.primary } : {}),
+      },
       async (resolved, attemptSignal, callbacks) => {
         const adapted = this.adaptCandidateChatInput(resolved, messages, options);
         const cappedMaxTokens = this.computeHardBudgetMaxTokens(resolved, adapted, options.hardBudgetTokens);
@@ -701,18 +1086,49 @@ export class LangChainPlannerService {
     options.onResolvedModel?.(modelKey, fallbacks);
     const streamDurationMs = Math.max(0, Date.now() - startedAt);
     const streamCost = await this.emitUsageRecord(
-      options.purpose ?? 'chat',
+      purpose,
       modelKey,
       value.usage,
       streamDurationMs,
       fallbacks,
       options.onUsage,
     );
+
+    let cacheMissInfo: CacheHitInfo | undefined;
+    if (canUseCache && this.cacheService) {
+      const actualIsolation = this.buildCacheIsolation(modelKey, options.cacheContext)!;
+      const effectiveTemp = this.resolveEffectiveTemperature(modelKey, options.temperature);
+      await this.cacheService.storeResponse({
+        isolation: actualIsolation,
+        messages,
+        purpose,
+        tools,
+        outputSchema: options.outputSchema,
+        temperature: effectiveTemp,
+        topP: options.topP,
+        maxTokens: options.maxTokens,
+        allowSemantic: options.cacheContext?.allowSemantic ?? tools.length === 0,
+        hasToolCalls: Boolean(value.message?.tool_calls?.length),
+        response: {
+          output: value.output,
+          message: value.message,
+          model: value.model ?? modelKey,
+          ...(value.usage ? { usage: value.usage } : {}),
+          ...(streamCost ? { cost: streamCost } : {}),
+          createdAt: Date.now(),
+        },
+      }).catch(() => undefined);
+      cacheMissInfo = { hit: false, isolation: actualIsolation };
+    }
+
     return {
       ...value,
       model: value.model ?? modelKey,
       ...(fallbacks.length && !value.fallbacks ? { fallbacks } : {}),
       ...(streamCost && !value.cost ? { cost: streamCost } : {}),
+      ...(route ? { routing: route.decision } : {}),
+      ...(route?.decision.budgetWarning ? { budgetWarning: route.decision.budgetWarning } : {}),
+      ...(cacheMissInfo ? { cache: cacheMissInfo } : {}),
     };
   }
 
@@ -728,8 +1144,21 @@ export class LangChainPlannerService {
       throw createAbortError('Planner invocation aborted');
     }
 
-    const chain = resolveLlmCandidates(this.config, options.model, options.fallbacks);
-    const candidates = orderModels(this.config, chain.candidates, options.messages, options.tools, options, this.stats);
+    const fallbackPrimary = options.preResolvedPrimary;
+    let primaryKey: string;
+    let candidates: string[];
+    if (options.preResolvedCandidates && options.preResolvedCandidates.length > 0 && fallbackPrimary) {
+      primaryKey = fallbackPrimary;
+      candidates = options.preResolvedCandidates;
+    } else {
+      const chain = resolveLlmCandidates(this.config, options.model, options.fallbacks);
+      primaryKey = chain.primary;
+      const evaluated = resolveRoutingDecision(this.config, chain.candidates, options.messages, options.tools, options, this.stats);
+      if (evaluated.blockedByBudget && evaluated.decision.budgetWarning) {
+        throw new BudgetNearLimitException(evaluated.decision.budgetWarning);
+      }
+      candidates = evaluated.candidates;
+    }
     const hasFallbacks = candidates.length > 1;
     const cbPolicy = resolveCircuitBreakerConfig(this.config, hasFallbacks);
     const fallbacks: LlmFallbackEvent[] = [];
@@ -853,7 +1282,7 @@ export class LangChainPlannerService {
         })();
         const value = interrupted ? await Promise.race([attempt, interrupted]) : await attempt;
         stats.succeeded++;
-        if (i === 0 && candidateKey !== chain.primary) stats.routed++;
+        if (i === 0 && candidateKey !== primaryKey) stats.routed++;
         const duration = Math.max(1, Date.now() - started);
         stats.latencyMs = stats.latencyMs === undefined ? duration : Math.round(stats.latencyMs * 0.8 + duration * 0.2);
         this.circuitBreaker.recordSuccess(candidateKey, isProbe);

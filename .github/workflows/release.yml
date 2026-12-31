@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+    paths:
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag to create/update release for (leave empty to sync all missing v* tags)'
+        required: false
+        default: ''
+      force_update:
+        description: 'Overwrite release notes if the release already exists'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: github-releases
+  cancel-in-progress: false
+
+jobs:
+  create-releases:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync GitHub Releases from version tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE_UPDATE: ${{ inputs.force_update }}
+        run: |
+          node <<'EOF'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const os = require('node:os');
+          const path = require('node:path');
+
+          function run(cmd, args) {
+            return execFileSync(cmd, args, {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }).trim();
+          }
+
+          const repo = process.env.GITHUB_REPOSITORY;
+          const eventName = process.env.EVENT_NAME || '';
+          const inputTag = (process.env.INPUT_TAG || '').trim();
+          const forceUpdate = process.env.FORCE_UPDATE === 'true';
+
+          const tagOutput = run('git', ['tag', '-l', 'v*', '--sort=v:refname']);
+          const allTags = tagOutput ? tagOutput.split('\n').map((t) => t.trim()).filter(Boolean) : [];
+
+          if (allTags.length === 0) {
+            console.log('No v* tags found; nothing to release.');
+            process.exit(0);
+          }
+
+          const stableTags = allTags.filter((tag) => !tag.includes('-'));
+          const latestStableTag = stableTags.length > 0 ? stableTags[stableTags.length - 1] : null;
+
+          let targetTags = allTags;
+          if (eventName === 'workflow_dispatch' && inputTag) {
+            if (!allTags.includes(inputTag)) {
+              console.error(`Tag "${inputTag}" was not found in repository tags.`);
+              process.exit(1);
+            }
+            targetTags = [inputTag];
+          }
+
+          const releasesJson = run('gh', ['release', 'list', '--limit', '1000', '--json', 'tagName']);
+          const existingTags = new Set(JSON.parse(releasesJson || '[]').map((item) => item.tagName));
+
+          function buildReleaseNotes(tag, prevTag) {
+            const range = prevTag ? `${prevTag}..${tag}` : tag;
+            const rawLog = run('git', [
+              'log',
+              '--no-merges',
+              '--format=%H%x1f%s%x1e',
+              range,
+            ]);
+
+            const versionOnlyRe = /^v?\d+\.\d+\.\d+(?:[-+].+)?$/i;
+            const entries = rawLog
+              ? rawLog
+                  .split('\x1e')
+                  .map((record) => record.trim())
+                  .filter(Boolean)
+                  .map((record) => {
+                    const [hash, ...rest] = record.split('\x1f');
+                    const subject = rest.join('\x1f').trim();
+                    return { hash: (hash || '').trim(), subject };
+                  })
+                  .filter(({ subject }) => subject && !versionOnlyRe.test(subject))
+              : [];
+
+            const groups = [
+              { title: 'Features', match: /^feat(\([^)]+\))?:/i, items: [] },
+              { title: 'Bug Fixes', match: /^fix(\([^)]+\))?:/i, items: [] },
+              { title: 'Performance', match: /^perf(\([^)]+\))?:/i, items: [] },
+              { title: 'Other Changes', match: null, items: [] },
+            ];
+
+            for (const entry of entries) {
+              const group = groups.find((g) => g.match && g.match.test(entry.subject)) || groups[groups.length - 1];
+              group.items.push(`- ${entry.subject} (${entry.hash.slice(0, 8)})`);
+            }
+
+            const sections = [];
+            const nonEmptyGroups = groups.filter((g) => g.items.length > 0);
+            if (nonEmptyGroups.length === 0) {
+              sections.push(`Maintenance release for \`${tag}\`.`);
+            } else {
+              for (const g of nonEmptyGroups) {
+                sections.push(`### ${g.title}\n\n${g.items.join('\n')}`);
+              }
+            }
+
+            const footer = prevTag
+              ? `**Full Changelog**: https://github.com/${repo}/compare/${prevTag}...${tag}`
+              : `**Commits**: https://github.com/${repo}/commits/${tag}`;
+            sections.push(footer);
+
+            return sections.join('\n\n') + '\n';
+          }
+
+          for (const tag of targetTags) {
+            const exists = existingTags.has(tag);
+            if (exists && !forceUpdate) {
+              console.log(`Skipping ${tag}: GitHub Release already exists.`);
+              continue;
+            }
+
+            const tagIndex = allTags.indexOf(tag);
+            const prevTag = tagIndex > 0 ? allTags[tagIndex - 1] : null;
+            const notes = buildReleaseNotes(tag, prevTag);
+            const notesFile = path.join(os.tmpdir(), `release-notes-${tag.replace(/[^a-zA-Z0-9._-]/g, '_')}.md`);
+            fs.writeFileSync(notesFile, notes, 'utf8');
+
+            const isPrerelease = tag.includes('-');
+            const isLatest = !isPrerelease && tag === latestStableTag;
+
+            if (exists) {
+              const args = ['release', 'edit', tag, '--title', tag, '--notes-file', notesFile];
+              if (isPrerelease) {
+                args.push('--prerelease');
+              } else {
+                args.push(isLatest ? '--latest' : '--latest=false');
+              }
+              console.log(`Updating GitHub Release for ${tag}...`);
+              run('gh', args);
+            } else {
+              const args = ['release', 'create', tag, '--verify-tag', '--title', tag, '--notes-file', notesFile];
+              if (isPrerelease) {
+                args.push('--prerelease');
+              } else {
+                args.push(isLatest ? '--latest' : '--latest=false');
+              }
+              console.log(`Creating GitHub Release for ${tag}...`);
+              run('gh', args);
+            }
+          }
+          EOF
